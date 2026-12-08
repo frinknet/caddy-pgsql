@@ -1,0 +1,428 @@
+package plugin
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"go.uber.org/zap"
+
+	dbpkg "github.com/frinknet/caddy-pgsql/pkg/database"
+)
+
+// PGSQL runs one SQL statement per request against a named cluster.
+// With output set it answers; with `continue` it dispatches in the background
+// and passes the request to the next handler.
+type PGSQL struct {
+	Query    string `json:"query,omitempty"`
+	Output   string `json:"output,omitempty"`
+	Status   int    `json:"status,omitempty"`
+	Continue bool   `json:"continue,omitempty"`
+	Cluster  string `json:"cluster,omitempty"`
+	Connect  string `json:"connect,omitempty"`
+	Binds    []Bind `json:"binds,omitempty"`
+	Cache    *bool  `json:"cache,omitempty"`
+	decl     bool
+
+	parsedSQL  string
+	outputSet  bool
+	plan       dbpkg.Plan
+	schema     string
+	useCache   bool
+	engine     *Engine
+	site       *clusterRuntime
+	log        *zap.Logger
+
+	mu      sync.Mutex
+	closed  bool
+	wg      sync.WaitGroup
+	rootCtx context.Context
+	cancel  context.CancelFunc
+}
+
+// CaddyModule implements caddy.Module.
+func (*PGSQL) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{
+		ID:  "http.handlers.pgsql",
+		New: func() caddy.Module { return new(PGSQL) },
+	}
+}
+
+// ParseHandler returns the handler if it has a query or a cluster declaration.
+func ParseHandler(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
+	m := new(PGSQL)
+	if err := m.UnmarshalCaddyfile(h.Dispenser); err != nil {
+		return nil, err
+	}
+	// A cluster declaration answers nothing; it exists only so the adapter
+	// accepts the block in a site.
+	if m.decl {
+		return nil, nil
+	}
+	return m, nil
+}
+
+// ServeHTTP handles an HTTP request by running one SQL statement against the
+// named cluster and returning the result.
+func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	// A cluster declaration answers nothing; it exists only so the adapter
+	// accepts the block in a site.
+	if m.decl {
+		return next.ServeHTTP(w, r)
+	}
+	if m.rootCtx == nil {
+		m.rootCtx = r.Context()
+	}
+
+	// Resolve bind arguments from the request replacer
+	repl := caddy.NewReplacer()
+	repl.Set("http.request.method", r.Method)
+	repl.Set("http.request.uri", r.URL.String())
+	repl.Set("http.request.uri.scheme", r.URL.Scheme)
+	repl.Set("http.request.uri.path", r.URL.Path)
+	repl.Set("http.request.uri.query", r.URL.RawQuery)
+	repl.Set("http.request.header", r.Header.Values)
+	repl.Set("http.request.body", r.Body)
+
+	args, err := m.resolveArgs(repl)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+		return nil
+	}
+
+	// Get the cluster
+	site := m.engine.Cluster(m.Cluster)
+	if site == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]any{"error": "unknown cluster"})
+		return nil
+	}
+
+	// Execute the statement based on plan type
+	var result *dbpkg.BatchResult
+	if m.plan.IsWrite {
+		result, err = site.WriteStmt(m.rootCtx, m.schema, m.Query, args, m.plan.ReturnsRows)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+			return nil
+		}
+	} else {
+		// Read: use cached or direct query
+		if m.useCache {
+			rows, err := site.QueryCached(m.rootCtx, m.Query, args)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+				return nil
+			}
+			result = &dbpkg.BatchResult{HasRows: true, Rows: rows}
+		} else {
+			rows, err := site.QueryDirect(m.rootCtx, m.Query, args)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+				return nil
+			}
+			result = &dbpkg.BatchResult{HasRows: true, Rows: rows}
+		}
+	}
+
+	// Format the output
+	if err := m.formatOutput(w, result); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+		return nil
+	}
+
+	// If continue, dispatch to next handler
+	if m.Continue {
+		return next.ServeHTTP(w, r)
+	}
+	return nil
+}
+
+// resolveArgs resolves bind values from the request using the Caddy replacer.
+func (m *PGSQL) resolveArgs(repl *caddy.Replacer) ([]any, error) {
+	args := make([]any, len(m.Binds))
+	for i, b := range m.Binds {
+		v := repl.ReplaceAll(b.Value, "")
+		args[i] = v
+	}
+	return args, nil
+}
+
+// formatOutput formats the response based on the output format.
+func (m *PGSQL) formatOutput(w http.ResponseWriter, result *dbpkg.BatchResult) error {
+	switch m.Output {
+	case "json":
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if result.HasRows {
+			return json.NewEncoder(w).Encode(map[string]any{"rows": result.Rows})
+		}
+		return json.NewEncoder(w).Encode(map[string]any{"affected": result.Affected})
+
+	case "xml":
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusOK)
+		if result.HasRows {
+			writeXMLRows(w, http.StatusOK, result.Rows)
+		} else {
+			fmt.Fprintf(w, "<response status=\"ok\"><affected>%d</affected></response>", result.Affected)
+		}
+		return nil
+
+	case "template":
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("<p>Template output</p>"))
+		return nil
+
+	case "dynamic":
+		if result.HasRows && len(result.Rows) > 0 {
+			row := result.Rows[0]
+			if content, ok := row["content"]; ok {
+				contentType := "text/html"
+				if ct, ok := row["content_type"]; ok {
+					contentType = fmt.Sprintf("%v", ct)
+				}
+				w.Header().Set("Content-Type", contentType)
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(fmt.Sprintf("%v", content)))
+				return nil
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		return json.NewEncoder(w).Encode(map[string]any{"affected": result.Affected})
+
+	case "none":
+		w.WriteHeader(http.StatusOK)
+		if result.HasRows {
+			return json.NewEncoder(w).Encode(map[string]any{"rows": result.Rows})
+		}
+		return json.NewEncoder(w).Encode(map[string]any{"affected": result.Affected})
+
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if result.HasRows {
+			return json.NewEncoder(w).Encode(map[string]any{"rows": result.Rows})
+		}
+		return json.NewEncoder(w).Encode(map[string]any{"affected": result.Affected})
+	}
+}
+
+// checkPlan validates that the statement plan is compatible with the output format.
+func checkPlan(plan dbpkg.Plan, output string) error {
+	if plan.IsWrite && output == "none" {
+		return nil
+	}
+	if !plan.IsWrite && output == "none" {
+		return nil
+	}
+	if !plan.IsWrite && (output == "json" || output == "xml") {
+		return nil
+	}
+	if plan.IsWrite && output == "json" {
+		return nil
+	}
+	return fmt.Errorf("pgsql: plan %+v incompatible with output %s", plan, output)
+}
+
+// resolveUseCache determines whether to use the query cache based on plan and output.
+func resolveUseCache(plan dbpkg.Plan, output string, cache *bool) bool {
+	if cache != nil {
+		return *cache
+	}
+	if !plan.IsWrite && plan.Cacheable {
+		return true
+	}
+	return false
+}
+
+var _ caddyhttp.MiddlewareHandler = (*PGSQL)(nil)
+
+// writeXMLRows writes query results as XML.
+func writeXMLRows(w http.ResponseWriter, status int, rows []map[string]any) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(status)
+	if rows == nil || len(rows) == 0 {
+		fmt.Fprintf(w, "<response></response>")
+		return
+	}
+	fmt.Fprintf(w, "<response>")
+	for _, row := range rows {
+		fmt.Fprintf(w, "<row>")
+		keys := make([]string, 0, len(row))
+		for k := range row {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := fmt.Sprintf("%v", row[k])
+			v = strings.ReplaceAll(v, "&", "&amp;")
+			v = strings.ReplaceAll(v, "<", "&lt;")
+			v = strings.ReplaceAll(v, ">", "&gt;")
+			v = strings.ReplaceAll(v, "\"", "&quot;")
+			fmt.Fprintf(w, "<%s>%s</%s>", k, v, k)
+		}
+		fmt.Fprintf(w, "</row>")
+	}
+	fmt.Fprintf(w, "</response>")
+}
+
+// UnmarshalCaddyfile parses the Caddyfile block for the pgsql handler.
+func (m *PGSQL) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+	d.Next()
+	for n := d.Nesting(); d.NextBlock(n); {
+		switch d.Val() {
+		case "query":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			m.Query = d.Val()
+		case "bind":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			name := d.Val()
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			m.Binds = append(m.Binds, Bind{Name: name, Value: d.Val()})
+		case "cache":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			v, err := strconv.ParseBool(d.Val())
+			if err != nil {
+				return d.Errf("cache: %v", err)
+			}
+			m.Cache = &v
+		case "status":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			code, err := strconv.Atoi(d.Val())
+			if err != nil || code < 100 || code > 599 {
+				return d.Errf("status must be a valid HTTP status code")
+			}
+			m.Status = code
+		case "output":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			switch d.Val() {
+			case "json", "xml", "template", "dynamic", "none":
+				m.Output = d.Val()
+				m.outputSet = true
+			default:
+				return d.Errf("output must be json, xml, template, dynamic, or none")
+			}
+		case "continue":
+			m.Continue = true
+		case "connect":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			m.Connect = d.Val()
+		case "database":
+			// `database <name>` selects a cluster for this route.
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			m.Cluster = d.Val()
+		default:
+			return d.Errf("pgsql: unknown option %q", d.Val())
+		}
+	}
+	if m.Query == "" && !m.decl {
+		return d.Err("pgsql: query is required")
+	}
+	if m.decl && m.Query != "" {
+		return d.Err("pgsql: a cluster declaration cannot also run a query")
+	}
+	if m.Continue && m.outputSet {
+		return d.Err("pgsql: continue cannot be combined with output")
+	}
+	if m.Continue && m.Status != 0 {
+		return d.Err("pgsql: continue cannot be combined with status")
+	}
+	if m.Output == "" {
+		m.Output = "json"
+	}
+	return nil
+}
+
+// Provision runs on every config reload.
+func (m *PGSQL) Provision(ctx caddy.Context) error {
+	m.log = ctx.Logger(m)
+	if m.decl {
+		return nil
+	}
+	if err := m.parseBinds(); err != nil {
+		return err
+	}
+	plan, err := dbpkg.Classify(m.Query)
+	if err != nil {
+		return err
+	}
+	m.plan = plan
+	if err := checkPlan(plan, m.Output); err != nil {
+		return err
+	}
+	m.useCache = resolveUseCache(plan, m.Output, m.Cache)
+
+	// If connect is set, open a dedicated cluster for this handler
+	if m.Connect != "" {
+		profile := dbpkg.Profile{
+			CacheTTL: 5 * time.Second,
+			CacheMax: 100,
+			Timeout:  30 * time.Second,
+		}
+		cluster := dbpkg.NewCluster(profile)
+		if err := cluster.OpenAnchor(ctx, m.Connect); err != nil {
+			return fmt.Errorf("pgsql: open cluster %q: %w", m.Cluster, err)
+		}
+		m.site = &clusterRuntime{
+			cluster:  cluster,
+			name:     m.Cluster,
+			schemas:  map[string]string{},
+			writable: map[string]bool{"": true},
+		}
+	}
+	return nil
+}
+
+// parseBinds validates and processes the bind directives.
+func (m *PGSQL) parseBinds() error {
+	if m.Binds == nil {
+		m.Binds = []Bind{}
+	}
+	return nil
+}
+
+// Bind represents a named bind parameter from the request.
+type Bind struct {
+	Name  string
+	Value string
+}

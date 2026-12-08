@@ -1,0 +1,97 @@
+# caddy-pgsql
+
+`caddy-pgsql` is a Caddy v2 plugin that exposes a PostgreSQL database over an
+HTTP request handler. It is a backend for `caddy-graphql` and shares that
+consumer's `Site`/`Runtime`/`Dialect` contract.
+
+## Modules
+
+| Module ID | Type | Purpose |
+|---|---|---|
+| `pgsql` | App | Owns connection pools per declared database cluster. |
+| `http.handlers.pgsql` | HTTP handler | Runs one SQL statement per request against a named cluster. |
+
+## Caddyfile
+
+### Global block
+
+```caddyfile
+pgsql {
+    cache_ttl 5s
+    cache_max 1000
+    timeout   30s
+    database <name> { ... }
+}
+```
+
+`cache_ttl`, `cache_max`, and `timeout` are engine defaults inherited by every
+database that does not override them.
+
+### Database declaration
+
+```caddyfile
+database <name> {
+    connect "<dsn>"
+    readonly
+    cache_ttl  <duration>
+    cache_max  <n>
+    timeout    <duration>
+}
+```
+
+- `<name>` is the cluster name, local to the Caddyfile. Must match
+  `[A-Za-z_][A-Za-z0-9_]*`.
+- `connect` takes the DSN as one argument. `{env.NAME}` is expanded at
+  provision; a missing variable is a config error.
+- `readonly` opens the pool with `default_transaction_read_only=on` and causes
+  writes to be refused.
+- `cache_ttl`, `cache_max`, `timeout` override the global defaults.
+
+### Handler block
+
+```caddyfile
+pgsql {
+    database <name>
+    query    "<sql>"
+    bind     <name> <value>
+    output   json|template|dynamic|none
+    status   <code>
+    continue
+}
+```
+
+- `database` names the cluster; empty means the `default` cluster.
+- `query` is one statement.
+- `bind` may be repeated; the value is a Caddy placeholder resolved from the
+  request.
+- `output` selects the response shape (`json`, `xml`, `template`, `dynamic`,
+  `none`). Default: `json`.
+- `continue` tells the handler to run `next` after the statement.
+
+## Placeholders
+
+PostgreSQL uses `$1, $2, ...` positional parameters. Bind values are resolved
+from the request via Caddy placeholders and passed positionally in declaration
+order.
+
+## Generation counters
+
+Every successful write bumps a per-schema generation counter. Cached reads are
+keyed by the generations of the schemas their SQL names, so a write to one
+schema only evicts entries that read it. Queries naming no schema use a
+cluster-wide counter.
+
+## Building
+
+    ./build.sh
+
+produces `<slug>:test` which `./test/e2e.sh` runs against.
+
+## Testing
+
+    sh test/unit.sh        # gofmt, go vet, go test in builder container
+    ./test/e2e.sh          # end-to-end against the built image
+
+## License
+
+See `NOTICE` and `LICENSE`.
