@@ -29,7 +29,7 @@ type Cluster struct {
 	mu       sync.Mutex
 	writable map[string]bool
 
-	gens map[string]*atomic.Uint64
+	gens sync.Map
 	anon atomic.Uint64
 
 	cache  *cache.ShardedLRU
@@ -46,7 +46,7 @@ func NewCluster(profile Profile) *Cluster {
 	return &Cluster{
 		profile:  profile,
 		writable: map[string]bool{},
-		gens:     map[string]*atomic.Uint64{},
+		gens:     sync.Map{},
 	}
 }
 
@@ -112,7 +112,7 @@ func (c *Cluster) OpenAnchor(ctx context.Context, dsn string) error {
 
 // QueryDirect runs the SQL statement directly on the pool without caching.
 func (c *Cluster) QueryDirect(ctx context.Context, sqlText string, args []any) ([]map[string]any, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.profile.Timeout)
+	ctx, cancel := c.profile.deadline(ctx)
 	defer cancel()
 
 	stmt, err := c.prepareStmt(ctx, sqlText)
@@ -139,7 +139,7 @@ func (c *Cluster) QueryCached(ctx context.Context, schemas []string, sqlText str
 		return c.QueryDirect(ctx, sqlText, args)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, c.profile.Timeout)
+	ctx, cancel := c.profile.deadline(ctx)
 	defer cancel()
 
 	gen := c.foldGens(schemas)
@@ -203,7 +203,7 @@ func (c *Cluster) prepareStmt(ctx context.Context, sqlText string) (*sql.Stmt, e
 
 // QueryStream opens rows with the deadline; the caller owns Close and the returned cancel.
 func (c *Cluster) QueryStream(ctx context.Context, sqlText string, args []any) (*sql.Rows, context.CancelFunc, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.profile.Timeout)
+	ctx, cancel := c.profile.deadline(ctx)
 	rows, err := c.anchor.QueryContext(ctx, sqlText, args...)
 	if err != nil {
 		return nil, cancel, fmt.Errorf("pgsql: querystream: %w", err)
@@ -219,7 +219,7 @@ func (c *Cluster) WriteStmt(ctx context.Context, schema, sqlText string, args []
 	}
 
 	// Apply timeout
-	ctx, cancel := context.WithTimeout(ctx, c.profile.Timeout)
+	ctx, cancel := c.profile.deadline(ctx)
 	defer cancel()
 
 	// Execute the statement
@@ -258,14 +258,8 @@ func (c *Cluster) WriteStmt(ctx context.Context, schema, sqlText string, args []
 
 // GenFor returns the generation counter of a schema, creating one on demand.
 func (c *Cluster) GenFor(schema string) *atomic.Uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if g, ok := c.gens[schema]; ok {
-		return g
-	}
-	g := new(atomic.Uint64)
-	c.gens[schema] = g
-	return g
+	g, _ := c.gens.LoadOrStore(schema, new(atomic.Uint64))
+	return g.(*atomic.Uint64)
 }
 
 // Gen returns the cluster-wide anon generation counter.
@@ -293,20 +287,14 @@ func (c *Cluster) foldGens(schemas []string) uint64 {
 }
 
 // bumpGen atomically bumps the generation counter of the named schema, or anon if schema is empty.
-// Only holds the cluster mutex for map lookup; the increment itself is lock-free.
+// The increment itself is lock-free; only the counter lookup uses the sharded map.
 func (c *Cluster) bumpGen(schema string) {
 	if schema == "" {
 		c.anon.Add(1)
 		return
 	}
-	c.mu.Lock()
-	g, ok := c.gens[schema]
-	if !ok {
-		g = new(atomic.Uint64)
-		c.gens[schema] = g
-	}
-	c.mu.Unlock()
-	g.Add(1)
+	g, _ := c.gens.LoadOrStore(schema, new(atomic.Uint64))
+	g.(*atomic.Uint64).Add(1)
 }
 
 // Writable returns whether the cluster accepts writes.

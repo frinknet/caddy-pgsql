@@ -10,7 +10,7 @@ import (
 func TestClusterGenForCreatesAndReturns(t *testing.T) {
 	c := &Cluster{
 		profile: Profile{CacheTTL: time.Minute, CacheMax: 100, Timeout: time.Second},
-		gens:    map[string]*atomic.Uint64{},
+		gens:    sync.Map{},
 	}
 
 	g1 := c.GenFor("public")
@@ -44,19 +44,15 @@ func TestClusterGen(t *testing.T) {
 func TestClusterBumpGen(t *testing.T) {
 	c := &Cluster{
 		profile: Profile{CacheTTL: time.Minute, CacheMax: 100, Timeout: time.Second},
-		gens:    map[string]*atomic.Uint64{},
+		gens:    sync.Map{},
 	}
 
 	// Bump schema "public" twice (creates counter on demand)
-	c.mu.Lock()
-	if c.gens["public"] == nil {
-		c.gens["public"] = new(atomic.Uint64)
-	}
-	c.mu.Unlock()
 	c.bumpGen("public")
 	c.bumpGen("public")
-	if c.gens["public"].Load() != 2 {
-		t.Fatalf("public gen = %d, want 2", c.gens["public"].Load())
+	g, _ := c.gens.Load("public")
+	if g.(*atomic.Uint64).Load() != 2 {
+		t.Fatalf("public gen = %d, want 2", g.(*atomic.Uint64).Load())
 	}
 
 	// Bump anon once
@@ -66,21 +62,17 @@ func TestClusterBumpGen(t *testing.T) {
 	}
 
 	// Bump schema "app" once
-	c.mu.Lock()
-	if c.gens["app"] == nil {
-		c.gens["app"] = new(atomic.Uint64)
-	}
-	c.mu.Unlock()
 	c.bumpGen("app")
-	if c.gens["app"].Load() != 1 {
-		t.Fatalf("app gen = %d, want 1", c.gens["app"].Load())
+	g, _ = c.gens.Load("app")
+	if g.(*atomic.Uint64).Load() != 1 {
+		t.Fatalf("app gen = %d, want 1", g.(*atomic.Uint64).Load())
 	}
 }
 
 func TestClusterFoldGens(t *testing.T) {
 	c := &Cluster{
 		profile: Profile{CacheTTL: time.Minute, CacheMax: 100, Timeout: time.Second},
-		gens:    map[string]*atomic.Uint64{},
+		gens:    sync.Map{},
 	}
 
 	// Empty schemas uses anon directly (no hash)
@@ -155,7 +147,7 @@ func TestClusterWritable(t *testing.T) {
 func TestClusterConcurrentGen(t *testing.T) {
 	c := &Cluster{
 		profile: Profile{CacheTTL: time.Minute, CacheMax: 100, Timeout: time.Second},
-		gens:    map[string]*atomic.Uint64{},
+		gens:    sync.Map{},
 	}
 
 	var wg sync.WaitGroup
@@ -169,8 +161,9 @@ func TestClusterConcurrentGen(t *testing.T) {
 	}
 	wg.Wait()
 
-	if c.gens["public"].Load() != 100 {
-		t.Fatalf("gen counter = %d, want 100", c.gens["public"].Load())
+	g, _ := c.gens.Load("public")
+	if g.(*atomic.Uint64).Load() != 100 {
+		t.Fatalf("gen counter = %d, want 100", g.(*atomic.Uint64).Load())
 	}
 }
 
@@ -190,9 +183,6 @@ func TestNewCluster(t *testing.T) {
 	}
 	if c.writable == nil {
 		t.Fatal("NewCluster did not initialize writable map")
-	}
-	if c.gens == nil {
-		t.Fatal("NewCluster did not initialize gens map")
 	}
 	if c.anon.Load() != 0 {
 		t.Fatal("NewCluster should start anon at 0")

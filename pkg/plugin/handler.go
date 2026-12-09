@@ -65,6 +65,11 @@ type PGSQL struct {
 	Cache    *bool  `json:"cache,omitempty"`
 	decl     bool
 
+	// Pool sizing overrides for dedicated clusters opened via `connect`.
+	PoolMaxOpen     int
+	PoolMaxIdle     int
+	PoolMaxLifetime time.Duration
+
 	parsedSQL string
 	outputSet bool
 	plan      dbpkg.Plan
@@ -420,6 +425,33 @@ func (m *PGSQL) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 			m.Connect = d.Val()
+		case "pool_max_open":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			n, err := strconv.Atoi(d.Val())
+			if err != nil || n < 1 {
+				return d.Errf("pool_max_open must be a positive integer")
+			}
+			m.PoolMaxOpen = n
+		case "pool_max_idle":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			n, err := strconv.Atoi(d.Val())
+			if err != nil || n < 1 {
+				return d.Errf("pool_max_idle must be a positive integer")
+			}
+			m.PoolMaxIdle = n
+		case "pool_max_lifetime":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil {
+				return d.Errf("invalid pool_max_lifetime %q: %w", d.Val(), err)
+			}
+			m.PoolMaxLifetime = dur
 		case "database":
 			// `database <name>` selects a cluster for this route.
 			if !d.NextArg() {
@@ -477,9 +509,12 @@ func (m *PGSQL) Provision(ctx caddy.Context) error {
 	// If connect is set, open a dedicated cluster for this handler
 	if m.Connect != "" {
 		profile := dbpkg.Profile{
-			CacheTTL: 5 * time.Second,
-			CacheMax: 100,
-			Timeout:  30 * time.Second,
+			CacheTTL:        5 * time.Second,
+			CacheMax:        100,
+			Timeout:         30 * time.Second,
+			PoolMaxOpen:     m.PoolMaxOpen,
+			PoolMaxIdle:     m.PoolMaxIdle,
+			PoolMaxLifetime: m.PoolMaxLifetime,
 		}
 		cluster := dbpkg.NewCluster(profile)
 		if err := cluster.OpenAnchor(ctx, m.Connect); err != nil {
