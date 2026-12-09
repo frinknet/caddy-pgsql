@@ -91,6 +91,7 @@ produces `<slug>:test` which `./test/e2e.sh` runs against.
 
     sh test/unit.sh        # gofmt, go vet, go test in builder container
     ./test/e2e.sh          # end-to-end against the built image
+    ./test/load.sh         # bounded load test against the built image
 
 ## License
 
