@@ -139,17 +139,18 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 		}
 	}
 
+	// If continue, run the statement for side effects but don't write a
+	// response — pass to the next handler in the chain.
+	if m.Continue {
+		return next.ServeHTTP(w, r)
+	}
+
 	// Format the output
 	if err := m.formatOutput(w, result); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 		return nil
-	}
-
-	// If continue, dispatch to next handler
-	if m.Continue {
-		return next.ServeHTTP(w, r)
 	}
 	return nil
 }
@@ -165,11 +166,16 @@ func (m *PGSQL) resolveArgs(repl *caddy.Replacer) ([]any, error) {
 }
 
 // formatOutput formats the response based on the output format.
+// m.Status overrides the HTTP status code when non-zero.
 func (m *PGSQL) formatOutput(w http.ResponseWriter, result *dbpkg.BatchResult) error {
+	status := http.StatusOK
+	if m.Status > 0 {
+		status = m.Status
+	}
 	switch m.Output {
 	case "json":
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(status)
 		if result.HasRows {
 			return json.NewEncoder(w).Encode(map[string]any{"rows": result.Rows})
 		}
@@ -177,9 +183,9 @@ func (m *PGSQL) formatOutput(w http.ResponseWriter, result *dbpkg.BatchResult) e
 
 	case "xml":
 		w.Header().Set("Content-Type", "application/xml")
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(status)
 		if result.HasRows {
-			writeXMLRows(w, http.StatusOK, result.Rows)
+			writeXMLRows(w, status, result.Rows)
 		} else {
 			fmt.Fprintf(w, "<response status=\"ok\"><affected>%d</affected></response>", result.Affected)
 		}
@@ -187,7 +193,7 @@ func (m *PGSQL) formatOutput(w http.ResponseWriter, result *dbpkg.BatchResult) e
 
 	case "template":
 		w.Header().Set("Content-Type", "text/html")
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(status)
 		w.Write([]byte("<p>Template output</p>"))
 		return nil
 
@@ -200,17 +206,17 @@ func (m *PGSQL) formatOutput(w http.ResponseWriter, result *dbpkg.BatchResult) e
 					contentType = fmt.Sprintf("%v", ct)
 				}
 				w.Header().Set("Content-Type", contentType)
-				w.WriteHeader(http.StatusOK)
+				w.WriteHeader(status)
 				w.Write([]byte(fmt.Sprintf("%v", content)))
 				return nil
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(status)
 		return json.NewEncoder(w).Encode(map[string]any{"affected": result.Affected})
 
 	case "none":
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(status)
 		if result.HasRows {
 			return json.NewEncoder(w).Encode(map[string]any{"rows": result.Rows})
 		}
@@ -218,7 +224,7 @@ func (m *PGSQL) formatOutput(w http.ResponseWriter, result *dbpkg.BatchResult) e
 
 	default:
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(status)
 		if result.HasRows {
 			return json.NewEncoder(w).Encode(map[string]any{"rows": result.Rows})
 		}

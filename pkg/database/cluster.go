@@ -91,6 +91,16 @@ func (c *Cluster) OpenAnchor(ctx context.Context, dsn string) error {
 	c.anchor.SetConnMaxLifetime(maxLifetime)
 	c.anchor.SetConnMaxIdleTime(connMaxIdleTime)
 
+	// When synchronous_commit is off, commits don't wait for WAL flush,
+	// dramatically improving write throughput at the cost of losing up to
+	// wal_writer_delay of data on crash.
+	if !c.profile.SyncCommit {
+		if _, err := anchor.ExecContext(ctx, "SET synchronous_commit = off"); err != nil {
+			anchor.Close()
+			return fmt.Errorf("pgsql: set synchronous_commit: %w", err)
+		}
+	}
+
 	// Create the LRU cache when the profile opts in
 	if c.profile.CacheTTL > 0 && c.profile.CacheMax > 0 {
 		c.cache = cache.New(c.profile.CacheMax)
@@ -230,22 +240,23 @@ func (c *Cluster) WriteStmt(ctx context.Context, schema, sqlText string, args []
 		if err != nil {
 			return nil, fmt.Errorf("pgsql: write query scan: %w", err)
 		}
-		return &BatchResult{Affected: 0, HasRows: true, Rows: rowsData}, nil
+		return &BatchResult{Affected: int64(len(rowsData)), HasRows: true, Rows: rowsData}, nil
 	}
 
 	stmt, err := c.prepareStmt(ctx, sqlText)
 	if err != nil {
 		return nil, fmt.Errorf("pgsql: prepare: %w", err)
 	}
-	_, err = stmt.ExecContext(ctx, args...)
+	res, err := stmt.ExecContext(ctx, args...)
 	if err != nil {
 		return nil, fmt.Errorf("pgsql: write exec: %w", err)
 	}
+	affected, _ := res.RowsAffected()
 
 	// Bump generation counter
 	c.bumpGen(schema)
 
-	return &BatchResult{Affected: 0, HasRows: false}, nil
+	return &BatchResult{Affected: affected, HasRows: false}, nil
 }
 
 // GenFor returns the generation counter of a schema, creating one on demand.
@@ -285,14 +296,20 @@ func (c *Cluster) foldGens(schemas []string) uint64 {
 }
 
 // bumpGen atomically bumps the generation counter of the named schema, or anon if schema is empty.
+// Only holds the cluster mutex for map lookup; the increment itself is lock-free.
 func (c *Cluster) bumpGen(schema string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if schema == "" {
 		c.anon.Add(1)
-	} else if g, ok := c.gens[schema]; ok {
-		g.Add(1)
+		return
 	}
+	c.mu.Lock()
+	g, ok := c.gens[schema]
+	if !ok {
+		g = new(atomic.Uint64)
+		c.gens[schema] = g
+	}
+	c.mu.Unlock()
+	g.Add(1)
 }
 
 // Writable returns whether the cluster accepts writes.

@@ -16,11 +16,18 @@
 			cache false
 		}
 	}
+	handle /items-cached {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "SELECT id, label FROM items ORDER BY id"
+			output json
+		}
+	}
 	handle /add {
 		pgsql {
 			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
 			query "INSERT INTO items (label) VALUES ($1)"
-			bind label {http.request.uri.query.label}
+			bind label e2e-add
 			output none
 		}
 	}

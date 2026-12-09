@@ -47,6 +47,7 @@ type Profile struct {
 	PoolMaxOpen     int
 	PoolMaxIdle     int
 	PoolMaxLifetime time.Duration
+	SyncCommit      bool // when false, sets synchronous_commit = off for faster writes
 }
 
 func (p Profile) deadline(ctx context.Context) (context.Context, context.CancelFunc) {

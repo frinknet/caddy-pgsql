@@ -101,6 +101,11 @@ for `pool_max_open`, `pool_max_idle`, and `pool_max_lifetime` can be set
 programmatically via the `Profile` struct; Caddyfile support for these is
 planned but not yet implemented.
 
+By default `synchronous_commit = off` is set on each cluster, so commits do not
+wait for WAL flush. This significantly improves write throughput at the cost of
+losing up to `wal_writer_delay` of data on crash. Set `SyncCommit: true` in the
+`Profile` to require fsync on every commit.
+
 ## Building
 
     ./build.sh
