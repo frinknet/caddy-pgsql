@@ -83,12 +83,13 @@ func TestClusterFoldGens(t *testing.T) {
 		gens:    map[string]*atomic.Uint64{},
 	}
 
-	// Empty schemas uses anon
-	key0 := c.foldGens(nil)
+	// Empty schemas uses anon directly (no hash)
+	if key0 := c.foldGens(nil); key0 != c.anon.Load() {
+		t.Fatalf("foldGens(nil) = %d, want anon %d", key0, c.anon.Load())
+	}
 	c.anon.Add(1)
-	key1 := c.foldGens(nil)
-	if key1 == key0 {
-		t.Fatal("foldGens with no schemas should change when anon changes")
+	if key1 := c.foldGens(nil); key1 != c.anon.Load() {
+		t.Fatalf("foldGens(nil) = %d, want anon %d", key1, c.anon.Load())
 	}
 
 	// Schema-specific gens

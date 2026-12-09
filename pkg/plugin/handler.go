@@ -73,22 +73,28 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 		return next.ServeHTTP(w, r)
 	}
 
-	// Resolve bind arguments from the request replacer
-	repl := caddy.NewReplacer()
-	repl.Set("http.request.method", r.Method)
-	repl.Set("http.request.uri", r.URL.String())
-	repl.Set("http.request.uri.scheme", r.URL.Scheme)
-	repl.Set("http.request.uri.path", r.URL.Path)
-	repl.Set("http.request.uri.query", r.URL.RawQuery)
-	repl.Set("http.request.header", r.Header.Values)
-	repl.Set("http.request.body", r.Body)
+	// Resolve bind arguments from the request replacer. Routes with no
+	// binds have nothing to resolve, so skip building a per-request
+	// replacer entirely.
+	var args []any
+	var err error
+	if len(m.Binds) > 0 {
+		repl := caddy.NewReplacer()
+		repl.Set("http.request.method", r.Method)
+		repl.Set("http.request.uri", r.URL.String())
+		repl.Set("http.request.uri.scheme", r.URL.Scheme)
+		repl.Set("http.request.uri.path", r.URL.Path)
+		repl.Set("http.request.uri.query", r.URL.RawQuery)
+		repl.Set("http.request.header", r.Header.Values)
+		repl.Set("http.request.body", r.Body)
 
-	args, err := m.resolveArgs(repl)
-	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
-		return nil
+		args, err = m.resolveArgs(repl)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+			return nil
+		}
 	}
 
 	// Get the cluster: a dedicated site cluster (from `connect`) takes

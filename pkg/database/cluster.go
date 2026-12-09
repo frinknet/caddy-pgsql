@@ -272,7 +272,12 @@ func (c *Cluster) Gen() uint64 {
 }
 
 // foldGens folds the generations of every named schema into one hash for cache keys.
+// With no schemas named the cluster-wide anon counter alone is the key, which
+// avoids a per-call hash allocation on the bind-less read path.
 func (c *Cluster) foldGens(schemas []string) uint64 {
+	if len(schemas) == 0 {
+		return c.anon.Load()
+	}
 	h := xxhash.New()
 	for _, s := range schemas {
 		g := c.GenFor(s)
@@ -281,11 +286,6 @@ func (c *Cluster) foldGens(schemas []string) uint64 {
 		b := strconv.AppendUint(nil, g.Load(), 10)
 		h.Write(b)
 		h.Write([]byte{0})
-	}
-	// If no schemas named, use anon
-	if len(schemas) == 0 {
-		b := strconv.AppendUint(nil, c.anon.Load(), 10)
-		h.Write(b)
 	}
 	return h.Sum64()
 }

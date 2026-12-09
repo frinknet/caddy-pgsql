@@ -28,8 +28,8 @@ DURATION="${DURATION:-5}"
 WORKERS="${WORKERS:-50}"
 
 cleanup() {
-	docker rm -f "$CONTAINER_NAME" "$PG_NAME" 2>/dev/null || true
-	docker network rm "$NET_NAME" 2>/dev/null || true
+	docker rm -f "$CONTAINER_NAME" "$PG_NAME" >/dev/null 2>&1 || true
+	docker network rm "$NET_NAME" >/dev/null 2>&1 || true
 	rm -rf "$TMP"
 }
 trap cleanup EXIT
