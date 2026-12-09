@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -208,6 +209,24 @@ func TestParseBindsNil(t *testing.T) {
 	}
 	if m.Binds == nil {
 		t.Error("parseBinds should initialize Binds to non-nil")
+	}
+}
+
+func BenchmarkEncodeJSON(b *testing.B) {
+	m := &PGSQL{Output: "json"}
+	rows := make([]map[string]any, 0, 10)
+	for i := 0; i < 10; i++ {
+		rows = append(rows, map[string]any{"id": int64(i), "label": "label-" + strconv.Itoa(i)})
+	}
+	result := &dbpkg.BatchResult{HasRows: true, Rows: rows}
+	w := httptest.NewRecorder()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		w.Body.Reset()
+		if err := m.formatOutput(w, result); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

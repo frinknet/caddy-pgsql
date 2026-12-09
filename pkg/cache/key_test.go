@@ -36,3 +36,13 @@ func TestKeyLargeGen(t *testing.T) {
 		t.Fatal("large gens should produce different keys")
 	}
 }
+
+func BenchmarkKey(b *testing.B) {
+	args := []any{int64(42), "bar", int64(7), "baz"}
+	sql := "SELECT * FROM foo WHERE a = $1 AND b = $2 AND c = $3 AND d = $4"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = Key(1, sql, args)
+	}
+}

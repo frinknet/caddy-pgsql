@@ -115,7 +115,7 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+			_ = encodeJSON(w, map[string]any{"error": err.Error()})
 			return nil
 		}
 	}
@@ -131,7 +131,7 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	if site == nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
-		json.NewEncoder(w).Encode(map[string]any{"error": "unknown cluster"})
+		_ = encodeJSON(w, map[string]any{"error": "unknown cluster"})
 		return nil
 	}
 
@@ -142,7 +142,7 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+			_ = encodeJSON(w, map[string]any{"error": err.Error()})
 			return nil
 		}
 	} else {
@@ -152,7 +152,7 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 			if err != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)
-				json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+				_ = encodeJSON(w, map[string]any{"error": err.Error()})
 				return nil
 			}
 			result = &dbpkg.BatchResult{HasRows: true, Rows: rows}
@@ -161,7 +161,7 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 			if err != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)
-				json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+				_ = encodeJSON(w, map[string]any{"error": err.Error()})
 				return nil
 			}
 			result = &dbpkg.BatchResult{HasRows: true, Rows: rows}
@@ -178,7 +178,7 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	if err := m.formatOutput(w, result); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+		_ = encodeJSON(w, map[string]any{"error": err.Error()})
 		return nil
 	}
 	return nil
