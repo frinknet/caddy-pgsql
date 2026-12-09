@@ -21,7 +21,7 @@ import (
 
 // jsonBufPool recycles bytes.Buffers so the common JSON response path encodes
 // into a reused buffer and writes once, instead of allocating a fresh buffer
-// (and Encoder) per response.
+// per response.
 var jsonBufPool = sync.Pool{
 	New: func() any {
 		return new(bytes.Buffer)
@@ -209,9 +209,17 @@ func (m *PGSQL) resolveArgs(repl *caddy.Replacer) ([]any, error) {
 	}
 	args := make([]any, 0, len(m.compiled))
 	for _, segs := range m.compiled {
-		if len(segs) == 1 && segs[0].key == "" {
-			// Pure literal: no replacer lookup needed.
-			args = append(args, segs[0].lit)
+		switch len(segs) {
+		case 1:
+			if segs[0].key == "" {
+				// Pure literal: no replacer lookup needed.
+				args = append(args, segs[0].lit)
+			} else if v, ok := repl.GetString(segs[0].key); ok {
+				// Single placeholder: resolve directly, no builder.
+				args = append(args, v)
+			} else {
+				args = append(args, "")
+			}
 			continue
 		}
 		var buf strings.Builder
