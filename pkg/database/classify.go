@@ -14,8 +14,8 @@ type Plan struct {
 }
 
 var (
-	keywordRe     = regexp.MustCompile(`^([A-Za-z]+)`)
-	returningRe   = regexp.MustCompile(`(?i)\bRETURNING\b`)
+	keywordRe      = regexp.MustCompile(`^([A-Za-z]+)`)
+	returningRe    = regexp.MustCompile(`(?i)\bRETURNING\b`)
 	writeKeywordRe = regexp.MustCompile(`(?i)\b(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)\b`)
 )
 

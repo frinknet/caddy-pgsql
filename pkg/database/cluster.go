@@ -6,8 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
+
+	"github.com/cespare/xxhash/v2"
+	"github.com/frinknet/caddy-pgsql/pkg/cache"
+	"golang.org/x/sync/singleflight"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
@@ -23,8 +29,14 @@ type Cluster struct {
 	mu       sync.Mutex
 	writable map[string]bool
 
-	gens    map[string]*atomic.Uint64
-	anon    atomic.Uint64
+	gens map[string]*atomic.Uint64
+	anon atomic.Uint64
+
+	cache  *cache.LRU
+	flight singleflight.Group
+
+	stmtMu sync.Mutex
+	stmts  map[string]*sql.Stmt
 
 	closed atomic.Bool
 }
@@ -35,6 +47,7 @@ func NewCluster(profile Profile) *Cluster {
 		profile:  profile,
 		writable: map[string]bool{},
 		gens:     map[string]*atomic.Uint64{},
+		stmts:    map[string]*sql.Stmt{},
 	}
 }
 
@@ -52,15 +65,36 @@ func (c *Cluster) OpenAnchor(ctx context.Context, dsn string) error {
 
 	c.anchor = anchor
 
-	// Set pool sizes
-	n := runtime.NumCPU()
-	if n > 8 {
-		n = 8
+	// Set pool sizes. Defaults: open = min(NumCPU, 8)*2 + 1, idle = open/2,
+	// lifetime = 30m so stale connections get recycled.
+	maxOpen := c.profile.PoolMaxOpen
+	if maxOpen <= 0 {
+		n := runtime.NumCPU()
+		if n > 8 {
+			n = 8
+		}
+		maxOpen = n*2 + 1
 	}
-	n = n*2 + 1
-	c.anchor.SetMaxOpenConns(n)
-	c.anchor.SetMaxIdleConns(n)
-	c.anchor.SetConnMaxLifetime(0)
+	maxIdle := c.profile.PoolMaxIdle
+	if maxIdle <= 0 {
+		maxIdle = maxOpen / 2
+		if maxIdle < 1 {
+			maxIdle = 1
+		}
+	}
+	maxLifetime := c.profile.PoolMaxLifetime
+	if maxLifetime <= 0 {
+		maxLifetime = 30 * time.Minute
+	}
+	c.anchor.SetMaxOpenConns(maxOpen)
+	c.anchor.SetMaxIdleConns(maxIdle)
+	c.anchor.SetConnMaxLifetime(maxLifetime)
+	c.anchor.SetConnMaxIdleTime(connMaxIdleTime)
+
+	// Create the LRU cache when the profile opts in
+	if c.profile.CacheTTL > 0 && c.profile.CacheMax > 0 {
+		c.cache = cache.New(c.profile.CacheMax)
+	}
 
 	return nil
 }
@@ -70,7 +104,12 @@ func (c *Cluster) QueryDirect(ctx context.Context, sqlText string, args []any) (
 	ctx, cancel := context.WithTimeout(ctx, c.profile.Timeout)
 	defer cancel()
 
-	rows, err := c.anchor.QueryContext(ctx, sqlText, args...)
+	stmt, err := c.prepareStmt(ctx, sqlText)
+	if err != nil {
+		return nil, fmt.Errorf("pgsql: prepare: %w", err)
+	}
+
+	rows, err := stmt.QueryContext(ctx, args...)
 	if err != nil {
 		return nil, fmt.Errorf("pgsql: query: %w", err)
 	}
@@ -79,10 +118,80 @@ func (c *Cluster) QueryDirect(ctx context.Context, sqlText string, args []any) (
 	return ScanRows(rows)
 }
 
-// QueryCached runs the SQL statement with optional caching.
-func (c *Cluster) QueryCached(ctx context.Context, sqlText string, args []any) ([]map[string]any, error) {
-	// For now, QueryCached delegates to QueryDirect (caching can be added later)
-	return c.QueryDirect(ctx, sqlText, args)
+// QueryCached runs the SQL statement with optional caching. Schemas are the
+// schema names referenced by the statement; when empty the cluster-wide anon
+// generation counter is used. A successful write bumps the relevant generation
+// counter, which changes the cache key and invalidates stale entries.
+func (c *Cluster) QueryCached(ctx context.Context, schemas []string, sqlText string, args []any) ([]map[string]any, error) {
+	// No cache configured: fall through to direct query.
+	if c.cache == nil {
+		return c.QueryDirect(ctx, sqlText, args)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, c.profile.Timeout)
+	defer cancel()
+
+	gen := c.foldGens(schemas)
+	key := cache.Key(gen, sqlText, args)
+	keyStr := strconv.FormatUint(key, 10)
+
+	// Fast path: cache hit.
+	if v, ok := c.cache.Get(key); ok {
+		rows, _ := v.([]map[string]any)
+		return rows, nil
+	}
+
+	// Deduplicate concurrent identical reads via singleflight.
+	res, err, _ := c.flight.Do(keyStr, func() (any, error) {
+		// Re-check inside the singleflight: another caller may have populated
+		// the cache while we were waiting for the lock.
+		if v, ok := c.cache.Get(key); ok {
+			rows, _ := v.([]map[string]any)
+			return rows, nil
+		}
+		rows, err := c.QueryDirect(ctx, sqlText, args)
+		if err != nil {
+			return nil, err
+		}
+		// Only cache small result sets to avoid unbounded memory growth.
+		if c.profile.CacheTTL > 0 && len(rows) <= 100 {
+			c.cache.Put(key, rows, c.profile.CacheTTL)
+		}
+		return rows, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows, _ := res.([]map[string]any)
+	return rows, nil
+}
+
+// prepareStmt returns a cached *sql.Stmt for sqlText, preparing it on first
+// use. database/sql handles re-preparation on connection recycling, so a
+// cached statement is safe for the life of the cluster.
+func (c *Cluster) prepareStmt(ctx context.Context, sqlText string) (*sql.Stmt, error) {
+	c.stmtMu.Lock()
+	if stmt, ok := c.stmts[sqlText]; ok {
+		c.stmtMu.Unlock()
+		return stmt, nil
+	}
+	c.stmtMu.Unlock()
+
+	stmt, err := c.anchor.PrepareContext(ctx, sqlText)
+	if err != nil {
+		return nil, err
+	}
+
+	c.stmtMu.Lock()
+	// Double-check: another goroutine may have prepared the same statement.
+	if existing, ok := c.stmts[sqlText]; ok {
+		c.stmtMu.Unlock()
+		stmt.Close()
+		return existing, nil
+	}
+	c.stmts[sqlText] = stmt
+	c.stmtMu.Unlock()
+	return stmt, nil
 }
 
 // QueryStream opens rows with the deadline; the caller owns Close and the returned cancel.
@@ -108,7 +217,11 @@ func (c *Cluster) WriteStmt(ctx context.Context, schema, sqlText string, args []
 
 	// Execute the statement
 	if returnsRows {
-		rows, err := c.anchor.QueryContext(ctx, sqlText, args...)
+		stmt, err := c.prepareStmt(ctx, sqlText)
+		if err != nil {
+			return nil, fmt.Errorf("pgsql: prepare: %w", err)
+		}
+		rows, err := stmt.QueryContext(ctx, args...)
 		if err != nil {
 			return nil, fmt.Errorf("pgsql: write query: %w", err)
 		}
@@ -120,7 +233,11 @@ func (c *Cluster) WriteStmt(ctx context.Context, schema, sqlText string, args []
 		return &BatchResult{Affected: 0, HasRows: true, Rows: rowsData}, nil
 	}
 
-	_, err := c.anchor.ExecContext(ctx, sqlText, args...)
+	stmt, err := c.prepareStmt(ctx, sqlText)
+	if err != nil {
+		return nil, fmt.Errorf("pgsql: prepare: %w", err)
+	}
+	_, err = stmt.ExecContext(ctx, args...)
 	if err != nil {
 		return nil, fmt.Errorf("pgsql: write exec: %w", err)
 	}
@@ -150,18 +267,21 @@ func (c *Cluster) Gen() uint64 {
 
 // foldGens folds the generations of every named schema into one hash for cache keys.
 func (c *Cluster) foldGens(schemas []string) uint64 {
-	h := uint64(fnvOffset64)
+	h := xxhash.New()
 	for _, s := range schemas {
 		g := c.GenFor(s)
-		h ^= g.Load()
-		h *= fnvPrime64
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+		b := strconv.AppendUint(nil, g.Load(), 10)
+		h.Write(b)
+		h.Write([]byte{0})
 	}
 	// If no schemas named, use anon
 	if len(schemas) == 0 {
-		h ^= c.anon.Load()
-		h *= fnvPrime64
+		b := strconv.AppendUint(nil, c.anon.Load(), 10)
+		h.Write(b)
 	}
-	return h
+	return h.Sum64()
 }
 
 // bumpGen atomically bumps the generation counter of the named schema, or anon if schema is empty.
@@ -194,6 +314,12 @@ func (c *Cluster) Anchor() *sql.DB {
 // Close closes the anchor pool. closed is an atomic Bool so Close is idempotent.
 func (c *Cluster) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
+		c.stmtMu.Lock()
+		for _, stmt := range c.stmts {
+			stmt.Close()
+		}
+		c.stmts = nil
+		c.stmtMu.Unlock()
 		if c.anchor != nil {
 			return c.anchor.Close()
 		}
@@ -201,8 +327,3 @@ func (c *Cluster) Close() error {
 	}
 	return nil
 }
-
-var (
-	fnvOffset64 = uint64(14695981039346656037)
-	fnvPrime64  = uint64(1099511628211)
-)

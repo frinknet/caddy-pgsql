@@ -3,6 +3,8 @@ package cache
 import (
 	"fmt"
 	"strconv"
+
+	"github.com/cespare/xxhash/v2"
 )
 
 var (
@@ -13,11 +15,6 @@ var (
 	tagBool    = "bool:"
 	tagNil     = "nil:"
 	tagBytes   = "[]uint8:"
-)
-
-const (
-	fnvOffset64 = 14695981039346656037
-	fnvPrime64  = 1099511628211
 )
 
 // Key hashes the generation, SQL text, and bind args into a cache key.
@@ -62,10 +59,5 @@ func Key(gen uint64, sqlText string, args []any) uint64 {
 		b = append(b, 0)
 	}
 
-	h := uint64(fnvOffset64)
-	for _, c := range b {
-		h ^= uint64(c)
-		h *= fnvPrime64
-	}
-	return h
+	return xxhash.Sum64(b)
 }

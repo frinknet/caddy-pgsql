@@ -32,14 +32,14 @@ type PGSQL struct {
 	Cache    *bool  `json:"cache,omitempty"`
 	decl     bool
 
-	parsedSQL  string
-	outputSet  bool
-	plan       dbpkg.Plan
-	schema     string
-	useCache   bool
-	engine     *Engine
-	site       *clusterRuntime
-	log        *zap.Logger
+	parsedSQL string
+	outputSet bool
+	plan      dbpkg.Plan
+	schema    string
+	useCache  bool
+	engine    *Engine
+	site      *clusterRuntime
+	log       *zap.Logger
 }
 
 // CaddyModule implements caddy.Module.
@@ -119,7 +119,7 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	} else {
 		// Read: use cached or direct query
 		if m.useCache {
-			rows, err := site.QueryCached(r.Context(), m.Query, args)
+			rows, err := site.QueryCached(r.Context(), nil, m.Query, args)
 			if err != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)

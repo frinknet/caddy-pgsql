@@ -69,6 +69,7 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
 			query "SELECT id, label FROM items ORDER BY id"
 			output json
+			cache false
 		}
 	}
 	handle /add {

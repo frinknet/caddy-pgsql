@@ -51,12 +51,13 @@ database <name> {
 
 ```caddyfile
 pgsql {
-    database <name>
-    query    "<sql>"
-    bind     <name> <value>
-    output   json|template|dynamic|none
-    status   <code>
-    continue
+   database <name>
+   query    "<sql>"
+   bind     <name> <value>
+   output   json|template|dynamic|none
+   status   <code>
+   continue
+   cache    <bool>
 }
 ```
 
@@ -67,6 +68,10 @@ pgsql {
 - `output` selects the response shape (`json`, `xml`, `template`, `dynamic`,
   `none`). Default: `json`.
 - `continue` tells the handler to run `next` after the statement.
+- `cache` enables or disables the query cache for this handler. Default: on for
+  cacheable reads (`SELECT`, `EXPLAIN`, `VALUES`, `SHOW`, write-less `WITH`),
+  off for writes and non-cacheable plans. An explicit `cache true`/`cache false`
+  overrides the plan-based default.
 
 ## Placeholders
 
@@ -80,6 +85,21 @@ Every successful write bumps a per-schema generation counter. Cached reads are
 keyed by the generations of the schemas their SQL names, so a write to one
 schema only evicts entries that read it. Queries naming no schema use a
 cluster-wide counter.
+
+## Connection pooling
+
+Each cluster opens one connection pool to PostgreSQL. Defaults:
+
+- `MaxOpenConns = min(NumCPU, 8) * 2 + 1`
+- `MaxIdleConns = MaxOpenConns / 2` (at least 1)
+- `ConnMaxLifetime = 30m`
+- `ConnMaxIdleTime = 60s`
+
+Idle connections are pruned after 60 seconds, and connections are recycled by
+age after 30 minutes to avoid holding stale connections. Per-cluster overrides
+for `pool_max_open`, `pool_max_idle`, and `pool_max_lifetime` can be set
+programmatically via the `Profile` struct; Caddyfile support for these is
+planned but not yet implemented.
 
 ## Building
 

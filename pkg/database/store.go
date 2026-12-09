@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"runtime"
+	"sync"
 	"time"
 )
 
@@ -39,10 +40,13 @@ func OpenDB(ctx context.Context, cfg OpenConfig) (*sql.DB, error) {
 }
 
 type Profile struct {
-	CacheTTL time.Duration
-	CacheMax int
-	Timeout  time.Duration
-	ReadOnly bool
+	CacheTTL        time.Duration
+	CacheMax        int
+	Timeout         time.Duration
+	ReadOnly        bool
+	PoolMaxOpen     int
+	PoolMaxIdle     int
+	PoolMaxLifetime time.Duration
 }
 
 func (p Profile) deadline(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -79,6 +83,18 @@ type rowScanner interface {
 	Close() error
 }
 
+// scanBuf holds reusable scan buffers to reduce per-row allocations.
+type scanBuf struct {
+	raw  []any
+	dest []any
+}
+
+var scanBufPool = sync.Pool{
+	New: func() any {
+		return &scanBuf{}
+	},
+}
+
 // ScanRows scans all rows from a rowScanner result.
 func ScanRows(rows rowScanner) ([]map[string]any, error) {
 	defer rows.Close()
@@ -86,17 +102,28 @@ func ScanRows(rows rowScanner) ([]map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	ncols := len(cols)
+
+	buf := scanBufPool.Get().(*scanBuf)
+	defer scanBufPool.Put(buf)
+
+	// Grow buffers if needed
+	if cap(buf.raw) < ncols {
+		buf.raw = make([]any, ncols)
+		buf.dest = make([]any, ncols)
+	}
+	raw := buf.raw[:ncols]
+	dest := buf.dest[:ncols]
+	for i := range raw {
+		dest[i] = &raw[i]
+	}
+
 	var out []map[string]any
 	for rows.Next() {
-		raw := make([]any, len(cols))
-		dest := make([]any, len(cols))
-		for i := range raw {
-			dest[i] = &raw[i]
-		}
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		row := map[string]any{}
+		row := make(map[string]any, ncols)
 		for i, c := range cols {
 			row[c] = raw[i]
 		}

@@ -129,8 +129,8 @@ func TestClusterClose(t *testing.T) {
 
 func TestClusterWritable(t *testing.T) {
 	c := &Cluster{
-		profile:   Profile{CacheTTL: time.Minute, CacheMax: 100, Timeout: time.Second},
-		writable:  map[string]bool{"public": true, "app": false},
+		profile:  Profile{CacheTTL: time.Minute, CacheMax: 100, Timeout: time.Second},
+		writable: map[string]bool{"public": true, "app": false},
 	}
 
 	w := c.Writable()

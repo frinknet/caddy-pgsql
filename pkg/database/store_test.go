@@ -77,8 +77,8 @@ func (m *mockRows) Scan(dest ...any) error {
 	}
 	return nil
 }
-func (m *mockRows) Close() error   { return nil }
-func (m *mockRows) Err() error     { return nil }
+func (m *mockRows) Close() error { return nil }
+func (m *mockRows) Err() error   { return nil }
 
 func TestOpenDBInvalidDSN(t *testing.T) {
 	_, err := OpenDB(context.Background(), OpenConfig{DSN: "not-a-valid-dsn://invalid"})

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -18,12 +19,12 @@ import (
 // Engine is the app: it owns clusters, declares databases, and serves
 // queries/updates against them.
 type Engine struct {
-	engine     EngineConfig
-	log        *zap.Logger
-	clusters   map[string]*clusterRuntime
-	order      []*clusterRuntime
-	fallback   *clusterRuntime
-	byName     map[string]bool
+	engine   EngineConfig
+	log      *zap.Logger
+	clusters map[string]*clusterRuntime
+	order    []*clusterRuntime
+	fallback *clusterRuntime
+	byName   map[string]bool
 }
 
 // EngineConfig holds the process-wide defaults.
@@ -36,11 +37,11 @@ type EngineConfig struct {
 // clusterRuntime is one cluster: it wraps a database.Cluster and provides
 // the Caddy-facing interface.
 type clusterRuntime struct {
-	cluster *dbpkg.Cluster
-	name    string
-	schemas map[string]string // schema_name -> canonical_name
+	cluster  *dbpkg.Cluster
+	name     string
+	schemas  map[string]string // schema_name -> canonical_name
 	writable map[string]bool
-	closed   bool
+	closed   atomic.Bool
 	mu       sync.Mutex
 }
 
@@ -157,53 +158,43 @@ func (r *clusterRuntime) Tables() map[string]string { return r.schemas }
 
 // WriteStmt runs a write statement against the cluster.
 func (r *clusterRuntime) WriteStmt(ctx context.Context, schema, sqlText string, args []any, returnsRows bool) (*dbpkg.BatchResult, error) {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
+	if r.closed.Load() {
 		return nil, context.Canceled
 	}
-	r.mu.Unlock()
 	return r.cluster.WriteStmt(ctx, schema, sqlText, args, returnsRows)
 }
 
 // QueryCached runs the SQL statement with optional caching.
-func (r *clusterRuntime) QueryCached(ctx context.Context, sqlText string, args []any) ([]map[string]any, error) {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
+func (r *clusterRuntime) QueryCached(ctx context.Context, schemas []string, sqlText string, args []any) ([]map[string]any, error) {
+	if r.closed.Load() {
 		return nil, context.Canceled
 	}
-	r.mu.Unlock()
-	return r.cluster.QueryCached(ctx, sqlText, args)
+	return r.cluster.QueryCached(ctx, schemas, sqlText, args)
 }
 
 // QueryDirect runs the SQL statement directly on the pool without caching.
 func (r *clusterRuntime) QueryDirect(ctx context.Context, sqlText string, args []any) ([]map[string]any, error) {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
+	if r.closed.Load() {
 		return nil, context.Canceled
 	}
-	r.mu.Unlock()
 	return r.cluster.QueryDirect(ctx, sqlText, args)
 }
 
 // Close closes the cluster's pool.
 func (r *clusterRuntime) Close() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		return nil
+	if r.closed.CompareAndSwap(false, true) {
+		return r.cluster.Close()
 	}
-	r.closed = true
-	return r.cluster.Close()
+	return nil
 }
 
 // Dialect returns "postgres".
 func (m *Engine) Dialect() interface{} { return "postgres" }
 
 // Site returns a simple site value.
-func (m *Engine) Site(clusterName string) interface{} { return map[string]interface{}{"cluster": clusterName} }
+func (m *Engine) Site(clusterName string) interface{} {
+	return map[string]interface{}{"cluster": clusterName}
+}
 
 // ParseGlobalOption parses a top-level pgsql block in the Caddyfile.
 // It parses engine defaults: cache_ttl, cache_max, timeout.
