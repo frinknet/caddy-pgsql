@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -101,6 +102,90 @@ func TestProfileReadOnly(t *testing.T) {
 func TestConnMaxIdleTime(t *testing.T) {
 	if connMaxIdleTime != 60*time.Second {
 		t.Errorf("connMaxIdleTime = %v, want 60s", connMaxIdleTime)
+	}
+}
+
+// BenchmarkScanRows measures the cost of scanning a result set into
+// []map[string]any, the shape every read path returns.
+func BenchmarkScanRows(b *testing.B) {
+	cols := []string{"id", "label"}
+	data := make([][]any, 50)
+	for i := range data {
+		data[i] = []any{int64(i), "label-" + strconv.Itoa(i)}
+	}
+	rows := &mockRows{cols: cols, data: data}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rows.idx = 0
+		out, err := ScanRows(rows)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(out) != len(data) {
+			b.Fatalf("expected %d rows, got %d", len(data), len(out))
+		}
+	}
+}
+
+// BenchmarkScanRowsBytes measures scanning with []byte columns, which drivers
+// may return as aliases of a reused read buffer.
+func BenchmarkScanRowsBytes(b *testing.B) {
+	cols := []string{"id", "blob"}
+	data := make([][]any, 50)
+	for i := range data {
+		data[i] = []any{int64(i), []byte("label-" + strconv.Itoa(i))}
+	}
+	rows := &mockRows{cols: cols, data: data}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rows.idx = 0
+		out, err := ScanRows(rows)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(out) != len(data) {
+			b.Fatalf("expected %d rows, got %d", len(data), len(out))
+		}
+	}
+}
+
+// TestScanRowsCopiesBytes ensures []byte values are not aliased across rows.
+// database/sql drivers may hand back a []byte that references a reused read
+// buffer, so each row must own a copy; without the copy, mutating one row's
+// bytes corrupts another row's.
+func TestScanRowsCopiesBytes(t *testing.T) {
+	shared := []byte("shared-value")
+	rows := &mockRows{
+		cols: []string{"b"},
+		data: [][]any{
+			{shared},
+			{shared},
+			{shared},
+		},
+	}
+	out, err := ScanRows(rows)
+	if err != nil {
+		t.Fatalf("ScanRows: %v", err)
+	}
+	if len(out) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(out))
+	}
+	for i := range out {
+		if string(out[i]["b"].([]byte)) != "shared-value" {
+			t.Errorf("row %d bytes = %q, want shared-value", i, out[i]["b"])
+		}
+	}
+	// Mutating one row must not leak into another.
+	b0, _ := out[0]["b"].([]byte)
+	for i := range b0 {
+		b0[i] = 'X'
+	}
+	if string(out[1]["b"].([]byte)) == string(b0) {
+		t.Fatal("row 1 bytes alias row 0's buffer: []byte values are not copied")
 	}
 }
 

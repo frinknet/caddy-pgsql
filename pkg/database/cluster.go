@@ -36,7 +36,7 @@ type Cluster struct {
 	flight singleflight.Group
 
 	stmtMu sync.Mutex
-	stmts  map[string]*sql.Stmt
+	stmts  sync.Map
 
 	closed atomic.Bool
 }
@@ -47,7 +47,6 @@ func NewCluster(profile Profile) *Cluster {
 		profile:  profile,
 		writable: map[string]bool{},
 		gens:     map[string]*atomic.Uint64{},
-		stmts:    map[string]*sql.Stmt{},
 	}
 }
 
@@ -180,27 +179,23 @@ func (c *Cluster) QueryCached(ctx context.Context, schemas []string, sqlText str
 // use. database/sql handles re-preparation on connection recycling, so a
 // cached statement is safe for the life of the cluster.
 func (c *Cluster) prepareStmt(ctx context.Context, sqlText string) (*sql.Stmt, error) {
-	c.stmtMu.Lock()
-	if stmt, ok := c.stmts[sqlText]; ok {
-		c.stmtMu.Unlock()
-		return stmt, nil
+	// Hot path: cached statements are looked up lock-free.
+	if stmt, ok := c.stmts.Load(sqlText); ok {
+		return stmt.(*sql.Stmt), nil
 	}
-	c.stmtMu.Unlock()
 
+	// Miss: prepare under a narrow lock so only one goroutine prepares a
+	// given statement; a concurrent preparer may have won the race.
+	c.stmtMu.Lock()
+	defer c.stmtMu.Unlock()
+	if stmt, ok := c.stmts.Load(sqlText); ok {
+		return stmt.(*sql.Stmt), nil
+	}
 	stmt, err := c.anchor.PrepareContext(ctx, sqlText)
 	if err != nil {
 		return nil, err
 	}
-
-	c.stmtMu.Lock()
-	// Double-check: another goroutine may have prepared the same statement.
-	if existing, ok := c.stmts[sqlText]; ok {
-		c.stmtMu.Unlock()
-		stmt.Close()
-		return existing, nil
-	}
-	c.stmts[sqlText] = stmt
-	c.stmtMu.Unlock()
+	c.stmts.Store(sqlText, stmt)
 	return stmt, nil
 }
 
@@ -331,12 +326,11 @@ func (c *Cluster) Anchor() *sql.DB {
 // Close closes the anchor pool. closed is an atomic Bool so Close is idempotent.
 func (c *Cluster) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
-		c.stmtMu.Lock()
-		for _, stmt := range c.stmts {
-			stmt.Close()
-		}
-		c.stmts = nil
-		c.stmtMu.Unlock()
+		c.stmts.Range(func(_, value any) bool {
+			value.(*sql.Stmt).Close()
+			return true
+		})
+		c.stmts = sync.Map{}
 		if c.anchor != nil {
 			return c.anchor.Close()
 		}

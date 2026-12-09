@@ -126,7 +126,13 @@ func ScanRows(rows rowScanner) ([]map[string]any, error) {
 		}
 		row := make(map[string]any, ncols)
 		for i, c := range cols {
-			row[c] = raw[i]
+			// database/sql drivers may hand back a []byte that aliases a
+			// reused read buffer; copy it so each row owns its value.
+			if v, ok := raw[i].([]byte); ok {
+				row[c] = append([]byte(nil), v...)
+			} else {
+				row[c] = raw[i]
+			}
 		}
 		out = append(out, row)
 	}

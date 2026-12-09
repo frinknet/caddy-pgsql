@@ -173,6 +173,29 @@ func TestNewZeroMax(t *testing.T) {
 	}
 }
 
+func BenchmarkLRUGet(b *testing.B) {
+	c := New(1000)
+	for i := 0; i < 1000; i++ {
+		c.Put(uint64(i), i, time.Hour)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = c.Get(uint64(i % 1000))
+	}
+}
+
+func BenchmarkLRUPut(b *testing.B) {
+	c := New(1000)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.Put(uint64(i), i, time.Hour)
+	}
+}
+
 func TestLRUConcurrent(t *testing.T) {
 	c := New(100)
 	var wg sync.WaitGroup
