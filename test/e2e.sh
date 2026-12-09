@@ -40,7 +40,7 @@ for i in $(seq 1 30); do
 done
 
 # Seed the database
-docker exec -i "$PG_NAME" psql -U pguser -d e2e >/dev/null 2>&1 <<'SQL'
+docker exec -e PGPASSWORD=pgsql -i "$PG_NAME" psql -U pguser -d e2e >/dev/null 2>&1 <<'SQL'
 DROP TABLE IF EXISTS items;
 CREATE TABLE items (
     id   SERIAL PRIMARY KEY,
