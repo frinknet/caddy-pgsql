@@ -28,6 +28,16 @@ var jsonBufPool = sync.Pool{
 	},
 }
 
+// replacerPool recycles request replacers so the bind path doesn't allocate
+// a fresh replacer (and set 7 header values) on every request. All use of a
+// pooled replacer happens synchronously inside ServeHTTP before it is
+// returned, so no leaked state survives across requests.
+var replacerPool = sync.Pool{
+	New: func() any {
+		return caddy.NewReplacer()
+	},
+}
+
 // encodeJSON writes v as JSON to w with a trailing newline, matching
 // json.Encoder.Encode output exactly, while reusing a pooled buffer.
 func encodeJSON(w http.ResponseWriter, v any) error {
@@ -102,7 +112,8 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	var args []any
 	var err error
 	if len(m.Binds) > 0 {
-		repl := caddy.NewReplacer()
+		repl := replacerPool.Get().(*caddy.Replacer)
+		defer replacerPool.Put(repl)
 		repl.Set("http.request.method", r.Method)
 		repl.Set("http.request.uri", r.URL.String())
 		repl.Set("http.request.uri.scheme", r.URL.Scheme)
@@ -242,14 +253,14 @@ func (m *PGSQL) formatOutput(w http.ResponseWriter, result *dbpkg.BatchResult) e
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
-		return json.NewEncoder(w).Encode(map[string]any{"affected": result.Affected})
+		return encodeJSON(w, map[string]any{"affected": result.Affected})
 
 	case "none":
 		w.WriteHeader(status)
 		if result.HasRows {
-			return json.NewEncoder(w).Encode(map[string]any{"rows": result.Rows})
+			return encodeJSON(w, map[string]any{"rows": result.Rows})
 		}
-		return json.NewEncoder(w).Encode(map[string]any{"affected": result.Affected})
+		return encodeJSON(w, map[string]any{"affected": result.Affected})
 
 	default:
 		w.Header().Set("Content-Type", "application/json")
