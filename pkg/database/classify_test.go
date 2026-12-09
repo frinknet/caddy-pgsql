@@ -129,3 +129,20 @@ func TestClassifyComments(t *testing.T) {
 		t.Fatal("SELECT after comment should return rows")
 	}
 }
+
+// BenchmarkClassify measures the cost of classifying a SQL statement, run
+// once per handler at provision time.
+func BenchmarkClassify(b *testing.B) {
+	stmts := []string{
+		"SELECT id, label FROM items ORDER BY id",
+		"INSERT INTO items (label) VALUES ($1)",
+		"UPDATE items SET label = $1 WHERE id = $2",
+		"DELETE FROM items WHERE id = $1",
+		"WITH cte AS (SELECT 1) SELECT * FROM cte",
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = Classify(stmts[i%len(stmts)])
+	}
+}

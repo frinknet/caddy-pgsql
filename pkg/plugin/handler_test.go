@@ -212,6 +212,95 @@ func TestParseBindsNil(t *testing.T) {
 	}
 }
 
+// BenchmarkResolveArgs measures per-request bind resolution: placeholder
+// expansion against a request replacer for each declared bind.
+func BenchmarkResolveArgs(b *testing.B) {
+	m := &PGSQL{Binds: []Bind{
+		{Name: "id", Value: "{http.request.uri.path}"},
+		{Name: "label", Value: "static"},
+		{Name: "method", Value: "{http.request.method}"},
+	}}
+	if err := m.parseBinds(); err != nil {
+		b.Fatal(err)
+	}
+	repl := caddy.NewReplacer()
+	repl.Set("http.request.uri.path", "/items/42")
+	repl.Set("http.request.method", "GET")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := m.resolveArgs(repl); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestCompileBindSegments(t *testing.T) {
+	cases := []struct {
+		in   string
+		want []bindSegment
+	}{
+		{"static", []bindSegment{{lit: "static"}}},
+		{"{http.request.uri.path}", []bindSegment{{key: "http.request.uri.path"}}},
+		{"pre-{http.request.uri.path}-post", []bindSegment{{lit: "pre-"}, {key: "http.request.uri.path"}, {lit: "-post"}}},
+		{`\{literal\}`, []bindSegment{{lit: "{literal}"}}},
+		{"a{b}c", []bindSegment{{lit: "a"}, {key: "b"}, {lit: "c"}}},
+		{"unclosed {", []bindSegment{{lit: "unclosed {"}}},
+	}
+	for _, tc := range cases {
+		got := compileBindValue(tc.in)
+		if len(got) != len(tc.want) {
+			t.Errorf("compileBindValue(%q): %d segments, want %d", tc.in, len(got), len(tc.want))
+			continue
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Errorf("compileBindValue(%q)[%d] = %+v, want %+v", tc.in, i, got[i], tc.want[i])
+			}
+		}
+	}
+}
+
+func TestResolveArgsMatchesReplaceAll(t *testing.T) {
+	m := &PGSQL{Binds: []Bind{
+		{Name: "id", Value: "{http.request.uri.path}"},
+		{Name: "label", Value: "static"},
+		{Name: "mixed", Value: "pre-{http.request.method}-post"},
+	}}
+	if err := m.parseBinds(); err != nil {
+		t.Fatalf("parseBinds: %v", err)
+	}
+	repl := replacerPool.Get().(*caddy.Replacer)
+	defer replacerPool.Put(repl)
+	repl.Set("http.request.uri.path", "/items/42")
+	repl.Set("http.request.method", "GET")
+
+	got, err := m.resolveArgs(repl)
+	if err != nil {
+		t.Fatalf("resolveArgs: %v", err)
+	}
+	want := []any{"/items/42", "static", "pre-GET-post"}
+	if len(got) != len(want) {
+		t.Fatalf("got %d args, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("arg %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	// Unknown placeholder resolves to empty, matching ReplaceAll semantics.
+	m2 := &PGSQL{Binds: []Bind{{Name: "x", Value: "{http.request.undefined}"}}}
+	if err := m2.parseBinds(); err != nil {
+		t.Fatalf("parseBinds: %v", err)
+	}
+	got2, _ := m2.resolveArgs(repl)
+	if got2[0] != "" {
+		t.Errorf("unknown placeholder = %q, want empty", got2[0])
+	}
+}
+
 func BenchmarkEncodeJSON(b *testing.B) {
 	m := &PGSQL{Output: "json"}
 	rows := make([]map[string]any, 0, 10)

@@ -73,6 +73,11 @@ type PGSQL struct {
 	engine    *Engine
 	site      *clusterRuntime
 	log       *zap.Logger
+
+	// compiled holds each bind value pre-parsed into literal and placeholder
+	// segments, so request-time resolution does not re-parse the placeholder
+	// template on every request.
+	compiled [][]bindSegment
 }
 
 // CaddyModule implements caddy.Module.
@@ -195,12 +200,31 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	return nil
 }
 
-// resolveArgs resolves bind values from the request using the Caddy replacer.
 func (m *PGSQL) resolveArgs(repl *caddy.Replacer) ([]any, error) {
-	args := make([]any, len(m.Binds))
-	for i, b := range m.Binds {
-		v := repl.ReplaceAll(b.Value, "")
-		args[i] = v
+	if m.compiled == nil {
+		m.compiled = make([][]bindSegment, 0, len(m.Binds))
+		for _, b := range m.Binds {
+			m.compiled = append(m.compiled, compileBindValue(b.Value))
+		}
+	}
+	args := make([]any, 0, len(m.compiled))
+	for _, segs := range m.compiled {
+		if len(segs) == 1 && segs[0].key == "" {
+			// Pure literal: no replacer lookup needed.
+			args = append(args, segs[0].lit)
+			continue
+		}
+		var buf strings.Builder
+		for _, seg := range segs {
+			if seg.key == "" {
+				buf.WriteString(seg.lit)
+				continue
+			}
+			if v, ok := repl.GetString(seg.key); ok {
+				buf.WriteString(v)
+			}
+		}
+		args = append(args, buf.String())
 	}
 	return args, nil
 }
@@ -266,9 +290,9 @@ func (m *PGSQL) formatOutput(w http.ResponseWriter, result *dbpkg.BatchResult) e
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		if result.HasRows {
-			return json.NewEncoder(w).Encode(map[string]any{"rows": result.Rows})
+			return encodeJSON(w, map[string]any{"rows": result.Rows})
 		}
-		return json.NewEncoder(w).Encode(map[string]any{"affected": result.Affected})
+		return encodeJSON(w, map[string]any{"affected": result.Affected})
 	}
 }
 
@@ -463,12 +487,71 @@ func (m *PGSQL) Provision(ctx caddy.Context) error {
 	return nil
 }
 
-// parseBinds validates and processes the bind directives.
+// parseBinds validates and processes the bind directives, pre-compiling each
+// value into literal/placeholder segments so ServeHTTP doesn't re-parse
+// placeholder templates on every request.
 func (m *PGSQL) parseBinds() error {
 	if m.Binds == nil {
 		m.Binds = []Bind{}
 	}
+	m.compiled = make([][]bindSegment, 0, len(m.Binds))
+	for _, b := range m.Binds {
+		m.compiled = append(m.compiled, compileBindValue(b.Value))
+	}
 	return nil
+}
+
+// bindSegment is one part of a compiled bind value: either a literal piece of
+// text or a placeholder key resolved from the request replacer.
+type bindSegment struct {
+	lit string // literal text when key is empty
+	key string // placeholder key (without braces) when non-empty
+}
+
+// compileBindValue splits a bind value into literal and placeholder segments,
+// mirroring caddy.Replacer.ReplaceAll placeholder/escape rules.
+func compileBindValue(v string) []bindSegment {
+	var segs []bindSegment
+	cur := strings.Builder{}
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		// Merge with a preceding literal so escaped braces stay in one segment.
+		if n := len(segs) - 1; n >= 0 && segs[n].key == "" {
+			segs[n].lit += cur.String()
+		} else {
+			segs = append(segs, bindSegment{lit: cur.String()})
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c == '\\' && i+1 < len(v) && (v[i+1] == '{' || v[i+1] == '}') {
+			flush()
+			cur.WriteByte(v[i+1])
+			i++
+			continue
+		}
+		if c == '{' {
+			end := strings.IndexByte(v[i+1:], '}')
+			if end < 0 {
+				// Unclosed brace: treat the rest as literal text.
+				cur.WriteString(v[i:])
+				break
+			}
+			flush()
+			segs = append(segs, bindSegment{key: v[i+1 : i+1+end]})
+			i += end + 1
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	flush()
+	if len(segs) == 0 {
+		segs = append(segs, bindSegment{lit: v})
+	}
+	return segs
 }
 
 // Bind represents a named bind parameter from the request.
