@@ -1,0 +1,214 @@
+package plugin
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
+	"go.uber.org/zap"
+
+	dbpkg "github.com/frinknet/caddy-pgsql/pkg/database"
+)
+
+func TestResolveArgs(t *testing.T) {
+	m := &PGSQL{Binds: []Bind{
+		{Name: "id", Value: "{http.request.uri.path}"},
+		{Name: "label", Value: "static"},
+	}}
+	repl := caddy.NewReplacer()
+	repl.Set("http.request.uri.path", "/items")
+
+	args, err := m.resolveArgs(repl)
+	if err != nil {
+		t.Fatalf("resolveArgs: %v", err)
+	}
+	if len(args) != 2 {
+		t.Fatalf("expected 2 args, got %d", len(args))
+	}
+	if args[0] != "/items" {
+		t.Errorf("arg[0] = %q, want /items", args[0])
+	}
+	if args[1] != "static" {
+		t.Errorf("arg[1] = %q, want static", args[1])
+	}
+}
+
+func TestResolveArgsEmptyBinds(t *testing.T) {
+	m := &PGSQL{Binds: []Bind{}}
+	repl := caddy.NewReplacer()
+	args, err := m.resolveArgs(repl)
+	if err != nil {
+		t.Fatalf("resolveArgs: %v", err)
+	}
+	if args == nil || len(args) != 0 {
+		t.Fatalf("expected empty args, got %v", args)
+	}
+}
+
+func TestCheckPlan(t *testing.T) {
+	read := dbpkg.Plan{ReturnsRows: true, Cacheable: true}
+	write := dbpkg.Plan{IsWrite: true}
+
+	if err := checkPlan(read, "json"); err != nil {
+		t.Errorf("read/json: %v", err)
+	}
+	if err := checkPlan(read, "xml"); err != nil {
+		t.Errorf("read/xml: %v", err)
+	}
+	if err := checkPlan(read, "none"); err != nil {
+		t.Errorf("read/none: %v", err)
+	}
+	if err := checkPlan(write, "json"); err != nil {
+		t.Errorf("write/json: %v", err)
+	}
+	if err := checkPlan(write, "none"); err != nil {
+		t.Errorf("write/none: %v", err)
+	}
+	if err := checkPlan(write, "template"); err == nil {
+		t.Error("write/template should be incompatible")
+	}
+}
+
+func TestResolveUseCache(t *testing.T) {
+	readCacheable := dbpkg.Plan{ReturnsRows: true, Cacheable: true}
+	readUncacheable := dbpkg.Plan{ReturnsRows: true, Cacheable: false}
+	write := dbpkg.Plan{IsWrite: true}
+
+	if !resolveUseCache(readCacheable, "json", nil) {
+		t.Error("cacheable read should use cache by default")
+	}
+	if resolveUseCache(readUncacheable, "json", nil) {
+		t.Error("uncacheable read should not use cache by default")
+	}
+	if resolveUseCache(write, "json", nil) {
+		t.Error("write should not use cache by default")
+	}
+	// explicit override
+	off := false
+	if resolveUseCache(readCacheable, "json", &off) {
+		t.Error("explicit cache=false should disable cache")
+	}
+	on := true
+	if !resolveUseCache(readUncacheable, "json", &on) {
+		t.Error("explicit cache=true should enable cache even for uncacheable plan")
+	}
+}
+
+func TestFormatOutputJSON(t *testing.T) {
+	m := &PGSQL{Output: "json"}
+	w := httptest.NewRecorder()
+	result := &dbpkg.BatchResult{HasRows: true, Rows: []map[string]any{
+		{"id": int64(1), "label": "first"},
+	}}
+	if err := m.formatOutput(w, result); err != nil {
+		t.Fatalf("formatOutput: %v", err)
+	}
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", w.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	rows, ok := body["rows"].([]any)
+	if !ok || len(rows) != 1 {
+		t.Fatalf("expected 1 row, got %v", rows)
+	}
+}
+
+func TestFormatOutputJSONNoRows(t *testing.T) {
+	m := &PGSQL{Output: "json"}
+	w := httptest.NewRecorder()
+	result := &dbpkg.BatchResult{HasRows: false, Affected: 3}
+	if err := m.formatOutput(w, result); err != nil {
+		t.Fatalf("formatOutput: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if body["affected"] != float64(3) {
+		t.Errorf("affected = %v, want 3", body["affected"])
+	}
+}
+
+func TestFormatOutputXML(t *testing.T) {
+	m := &PGSQL{Output: "xml"}
+	w := httptest.NewRecorder()
+	result := &dbpkg.BatchResult{HasRows: true, Rows: []map[string]any{
+		{"id": int64(1), "label": "first"},
+	}}
+	if err := m.formatOutput(w, result); err != nil {
+		t.Fatalf("formatOutput: %v", err)
+	}
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "<label>first</label>") {
+		t.Errorf("body missing label: %s", w.Body.String())
+	}
+	if w.Header().Get("Content-Type") != "application/xml" {
+		t.Errorf("content-type = %q, want application/xml", w.Header().Get("Content-Type"))
+	}
+}
+
+func TestFormatOutputNone(t *testing.T) {
+	m := &PGSQL{Output: "none"}
+	w := httptest.NewRecorder()
+	result := &dbpkg.BatchResult{HasRows: false, Affected: 0}
+	if err := m.formatOutput(w, result); err != nil {
+		t.Fatalf("formatOutput: %v", err)
+	}
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", w.Code)
+	}
+}
+
+func TestFormatOutputDynamic(t *testing.T) {
+	m := &PGSQL{Output: "dynamic"}
+	w := httptest.NewRecorder()
+	result := &dbpkg.BatchResult{HasRows: true, Rows: []map[string]any{
+		{"content": "<b>hi</b>", "content_type": "text/html"},
+	}}
+	if err := m.formatOutput(w, result); err != nil {
+		t.Fatalf("formatOutput: %v", err)
+	}
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", w.Code)
+	}
+	if w.Header().Get("Content-Type") != "text/html" {
+		t.Errorf("content-type = %q, want text/html", w.Header().Get("Content-Type"))
+	}
+	if w.Body.String() != "<b>hi</b>" {
+		t.Errorf("body = %q, want <b>hi</b>", w.Body.String())
+	}
+}
+
+func TestReadOnlyWriteStmtRejected(t *testing.T) {
+	c := dbpkg.NewCluster(dbpkg.Profile{ReadOnly: true, CacheTTL: time.Minute, CacheMax: 100, Timeout: time.Second})
+	ctx := caddy.Context{}
+
+	_, err := c.WriteStmt(ctx, "public", "INSERT INTO foo (a) VALUES (1)", nil, false)
+	if err == nil {
+		t.Fatal("readonly cluster should reject writes")
+	}
+	if !strings.Contains(err.Error(), "readonly") {
+		t.Errorf("error = %q, want readonly mentioned", err)
+	}
+}
+
+func TestParseBindsNil(t *testing.T) {
+	m := &PGSQL{Binds: nil}
+	if err := m.parseBinds(); err != nil {
+		t.Fatalf("parseBinds: %v", err)
+	}
+	if m.Binds == nil {
+		t.Error("parseBinds should initialize Binds to non-nil")
+	}
+}
+
+var _ = zap.NewExample

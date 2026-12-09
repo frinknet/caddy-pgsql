@@ -1,14 +1,12 @@
 package plugin
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -42,12 +40,6 @@ type PGSQL struct {
 	engine     *Engine
 	site       *clusterRuntime
 	log        *zap.Logger
-
-	mu      sync.Mutex
-	closed  bool
-	wg      sync.WaitGroup
-	rootCtx context.Context
-	cancel  context.CancelFunc
 }
 
 // CaddyModule implements caddy.Module.
@@ -80,9 +72,6 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	if m.decl {
 		return next.ServeHTTP(w, r)
 	}
-	if m.rootCtx == nil {
-		m.rootCtx = r.Context()
-	}
 
 	// Resolve bind arguments from the request replacer
 	repl := caddy.NewReplacer()
@@ -102,8 +91,14 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 		return nil
 	}
 
-	// Get the cluster
-	site := m.engine.Cluster(m.Cluster)
+	// Get the cluster: a dedicated site cluster (from `connect`) takes
+	// precedence, otherwise look up the named cluster on the engine app.
+	var site *clusterRuntime
+	if m.site != nil {
+		site = m.site
+	} else if m.engine != nil {
+		site = m.engine.Cluster(m.Cluster)
+	}
 	if site == nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
@@ -114,7 +109,7 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	// Execute the statement based on plan type
 	var result *dbpkg.BatchResult
 	if m.plan.IsWrite {
-		result, err = site.WriteStmt(m.rootCtx, m.schema, m.Query, args, m.plan.ReturnsRows)
+		result, err = site.WriteStmt(r.Context(), m.schema, m.Query, args, m.plan.ReturnsRows)
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
@@ -124,7 +119,7 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	} else {
 		// Read: use cached or direct query
 		if m.useCache {
-			rows, err := site.QueryCached(m.rootCtx, m.Query, args)
+			rows, err := site.QueryCached(r.Context(), m.Query, args)
 			if err != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)
@@ -133,7 +128,7 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 			}
 			result = &dbpkg.BatchResult{HasRows: true, Rows: rows}
 		} else {
-			rows, err := site.QueryDirect(m.rootCtx, m.Query, args)
+			rows, err := site.QueryDirect(r.Context(), m.Query, args)
 			if err != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)
@@ -233,19 +228,21 @@ func (m *PGSQL) formatOutput(w http.ResponseWriter, result *dbpkg.BatchResult) e
 
 // checkPlan validates that the statement plan is compatible with the output format.
 func checkPlan(plan dbpkg.Plan, output string) error {
-	if plan.IsWrite && output == "none" {
-		return nil
+	if plan.IsWrite {
+		switch output {
+		case "json", "none":
+			return nil
+		default:
+			return fmt.Errorf("pgsql: plan %+v incompatible with output %s", plan, output)
+		}
 	}
-	if !plan.IsWrite && output == "none" {
+	// Reads support every output shape.
+	switch output {
+	case "json", "xml", "template", "dynamic", "none":
 		return nil
+	default:
+		return fmt.Errorf("pgsql: plan %+v incompatible with output %s", plan, output)
 	}
-	if !plan.IsWrite && (output == "json" || output == "xml") {
-		return nil
-	}
-	if plan.IsWrite && output == "json" {
-		return nil
-	}
-	return fmt.Errorf("pgsql: plan %+v incompatible with output %s", plan, output)
 }
 
 // resolveUseCache determines whether to use the query cache based on plan and output.
@@ -378,6 +375,13 @@ func (m *PGSQL) Provision(ctx caddy.Context) error {
 	m.log = ctx.Logger(m)
 	if m.decl {
 		return nil
+	}
+	// Resolve the owning pgsql app so `database <name>` lookups work. A handler
+	// that sets `connect` opens its own dedicated cluster in m.site instead.
+	if app, err := ctx.App("pgsql"); err == nil {
+		if eng, ok := app.(*Engine); ok {
+			m.engine = eng
+		}
 	}
 	if err := m.parseBinds(); err != nil {
 		return err

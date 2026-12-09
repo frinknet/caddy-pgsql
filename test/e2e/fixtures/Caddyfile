@@ -7,22 +7,48 @@
 	}
 }
 
-pgsql {
-	cache_ttl 5s
-	cache_max 1000
-	timeout 30s
-
-	database default {
-		connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
-	}
-}
-
 :80 {
-	handle_path /items {
+	handle /items {
 		pgsql {
-			database default
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
 			query "SELECT id, label FROM items ORDER BY id"
 			output json
+		}
+	}
+	handle /add {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "INSERT INTO items (label) VALUES ($1)"
+			bind label {http.request.uri.query.label}
+			output none
+		}
+	}
+	handle /items.xml {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "SELECT id, label FROM items ORDER BY id"
+			output xml
+		}
+	}
+	handle /items.dyn {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "SELECT id, label FROM items ORDER BY id"
+			output dynamic
+		}
+	}
+	handle /items.none {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "SELECT id, label FROM items ORDER BY id"
+			output none
+		}
+	}
+	handle /ro-write {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "INSERT INTO items (label) VALUES ('blocked')"
+			output none
 		}
 	}
 }
