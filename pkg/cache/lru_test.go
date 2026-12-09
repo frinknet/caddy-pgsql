@@ -219,3 +219,52 @@ func TestLRUConcurrent(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkShardedLRUGet(b *testing.B) {
+	c := NewSharded(1000)
+	for i := 0; i < 1000; i++ {
+		c.Put(uint64(i), i, time.Hour)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = c.Get(uint64(i % 1000))
+	}
+}
+
+func BenchmarkShardedLRUPut(b *testing.B) {
+	c := NewSharded(1000)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.Put(uint64(i), i, time.Hour)
+	}
+}
+
+func BenchmarkShardedLRUConcurrent(b *testing.B) {
+	c := NewSharded(1000)
+	for i := 0; i < 1000; i++ {
+		c.Put(uint64(i), i, time.Hour)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			_, _ = c.Get(uint64(i % 1000))
+			i++
+		}
+	})
+}
+
+func BenchmarkCacheKey(b *testing.B) {
+	args := []any{int64(1), "two", int64(3), nil}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		Key(uint64(i), "SELECT * FROM items WHERE a = $1 AND b = $2 AND c = $3 AND d IS $4", args)
+	}
+}

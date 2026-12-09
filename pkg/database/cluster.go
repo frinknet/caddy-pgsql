@@ -32,7 +32,7 @@ type Cluster struct {
 	gens map[string]*atomic.Uint64
 	anon atomic.Uint64
 
-	cache  *cache.LRU
+	cache  *cache.ShardedLRU
 	flight singleflight.Group
 
 	stmtMu sync.Mutex
@@ -100,9 +100,11 @@ func (c *Cluster) OpenAnchor(ctx context.Context, dsn string) error {
 		}
 	}
 
-	// Create the LRU cache when the profile opts in
+	// Create the sharded LRU cache when the profile opts in. Sharding removes
+	// the single-mutex contention on concurrent cache reads (Gets) and writes
+	// (Puts).
 	if c.profile.CacheTTL > 0 && c.profile.CacheMax > 0 {
-		c.cache = cache.New(c.profile.CacheMax)
+		c.cache = cache.NewSharded(c.profile.CacheMax)
 	}
 
 	return nil

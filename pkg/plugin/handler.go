@@ -1,22 +1,45 @@
 package plugin
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
-	"go.uber.org/zap"
-
 	dbpkg "github.com/frinknet/caddy-pgsql/pkg/database"
+	"go.uber.org/zap"
 )
+
+// jsonBufPool recycles bytes.Buffers so the common JSON response path encodes
+// into a reused buffer and writes once, instead of allocating a fresh buffer
+// (and Encoder) per response.
+var jsonBufPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
+
+// encodeJSON writes v as JSON to w with a trailing newline, matching
+// json.Encoder.Encode output exactly, while reusing a pooled buffer.
+func encodeJSON(w http.ResponseWriter, v any) error {
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer jsonBufPool.Put(buf)
+	if err := json.NewEncoder(buf).Encode(v); err != nil {
+		return err
+	}
+	_, err := w.Write(buf.Bytes())
+	return err
+}
 
 // PGSQL runs one SQL statement per request against a named cluster.
 // With output set it answers; with `continue` it dispatches in the background
@@ -183,9 +206,9 @@ func (m *PGSQL) formatOutput(w http.ResponseWriter, result *dbpkg.BatchResult) e
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		if result.HasRows {
-			return json.NewEncoder(w).Encode(map[string]any{"rows": result.Rows})
+			return encodeJSON(w, map[string]any{"rows": result.Rows})
 		}
-		return json.NewEncoder(w).Encode(map[string]any{"affected": result.Affected})
+		return encodeJSON(w, map[string]any{"affected": result.Affected})
 
 	case "xml":
 		w.Header().Set("Content-Type", "application/xml")
