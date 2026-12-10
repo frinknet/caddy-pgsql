@@ -156,11 +156,16 @@ func OpenCluster(ctx, dsn string, readOnly bool, profile Profile) (*Cluster, err
 
 - Opens the anchor with `OpenDB`.
 - Creates the LRU if `CacheTTL > 0` and `CacheMax > 0`.
+- Starts a `LISTEN`/`NOTIFY` invalidation listener on the channel given by
+  `NotifyChannel` (defaults to `pgsql_cache_invalidate`) whenever the cache is
+  configured. The listener runs on a dedicated connection and bumps the
+  relevant generation counter on every `NOTIFY`, so external writers can
+  invalidate cached reads instantly.
 - Does not pre-create generation counters; `genFor` creates them on demand, because the schema set is discovered at provision, not declared.
 
 ### 5.2 Profiles
 
-`Profile{CacheTTL, CacheMax, ReadOnly, Timeout}`. A cluster has one profile; per-schema overrides do not exist.
+`Profile{CacheTTL, CacheMax, ReadOnly, Timeout, NotifyChannel}`. A cluster has one profile; per-schema overrides do not exist. `NotifyChannel` is the `LISTEN`/`NOTIFY` channel for cache invalidation from external writers; defaults to `pgsql_cache_invalidate` when empty.
 
 ### 5.3 Generation counters
 
@@ -190,11 +195,81 @@ func (c *Cluster) WriteStmt(ctx, schema, sqlText string, args []any, returnsRows
 - Applies the profile's deadline.
 - If the cluster is `readonly`, returns `pgsql: cluster is readonly`.
 - Runs `execDirect` on the anchor: `ExecContext` for non-returning statements, `QueryContext` + `ScanRows` for `returnsRows`.
-- On success, bumps the schema's generation (or `anon` if `schema` is empty).
+- On success, bumps the schema's generation (or `anon` if `schema` is empty) and emits `NOTIFY` on the invalidation channel so other instances and listeners invalidate their caches.
 
 ### 5.6 Lifecycle
 
-`Close()` closes the anchor. `closed` is a `atomic.Bool` so `Close` is idempotent. `Anchor()` returns the pool for introspection; the caller must not run request-path SQL on it.
+`Close()` closes the anchor, cancels the `NOTIFY` listener context and waits for the listener goroutine to exit. `closed` is a `atomic.Bool` so `Close` is idempotent. `Anchor()` returns the pool for introspection; the caller must not run request-path SQL on it.
+
+### 5.7 External invalidation via LISTEN/NOTIFY
+
+Whenever the cluster is open, it opens a dedicated connection and issues
+`LISTEN <channel>` on `NotifyChannel` (default `DefaultNotifyChannel` =
+`pgsql_cache_invalidate`). Any PostgreSQL client can invalidate cached reads
+by emitting:
+
+```sql
+NOTIFY pgsql_cache_invalidate, '';
+```
+
+An empty payload bumps the cluster-wide `anon` counter and invalidates all
+cached reads. The listener also accepts Hasura-compatible JSON payloads:
+
+```json
+{"table":"items","op":"INSERT","data":{"id":1},"old":null}
+```
+
+which bump `anon` and, when the table maps to a known schema, that schema's
+counter too. Listening reconnects with backoff if the listener connection
+drops. `Close()` cancels the listener context and waits for the goroutine to
+exit.
+
+Every successful write through this server's `WriteStmt` also bumps the
+generation counter and emits `NOTIFY pgsql_cache_invalidate, ''` on the same
+channel, so other instances and listeners invalidate their caches. The NOTIFY
+is best-effort: a failed emit does not fail the write, and `CacheTTL` still
+bounds staleness.
+
+**Writer contract:** external clients that write to the database should emit
+`NOTIFY pgsql_cache_invalidate, ''` after committing. Without NOTIFY (or
+database triggers via `auto_notify`), external writes are only invalidated
+when `CacheTTL` expires.
+
+#### For caddy-graphql consumers
+
+`clusterRuntime` exposes two methods for cache-aware consumers:
+
+- `GenFor(schema string) uint64` — current generation counter for a schema.
+  Key cached query results by (sql, args, generation); when the counter bumps,
+  cached entries are stale.
+- `NotifyChannel() string` — the LISTEN/NOTIFY channel name. Listen on this
+  channel to learn when writes occur and invalidate caches immediately.
+
+#### Auto-notify triggers
+
+When `Profile.AutoNotify` is true, the cluster introspects `information_schema`
+on open and creates a trigger function + statement-level AFTER INSERT/UPDATE/DELETE
+triggers on every base table. Each trigger emits `NOTIFY <channel>` with a
+Hasura-compatible JSON payload:
+
+```json
+{"table":"items","op":"INSERT","data":{"id":1},"old":null}
+```
+
+The listener parses the payload and:
+1. Always bumps the cluster-wide `anon` counter (invalidating schema-less reads).
+2. Maps the table name to its schema (from introspection) and bumps that
+   schema's counter too (invalidating schema-specific reads).
+
+Triggers are idempotent (`CREATE OR REPLACE FUNCTION`, `DROP TRIGGER IF EXISTS`),
+so config reloads are safe. Opt-in: creating triggers is DDL and should be
+deliberate. The handler-level `auto_notify` Caddyfile option sets
+`Profile.AutoNotify`.
+
+The NOTIFY payload shape matches Hasura's event trigger format
+(`table`, `op`, `data`, `old`), so tools built for Hasura's `skor` can consume
+our notifications directly.
+
 
 ---
 

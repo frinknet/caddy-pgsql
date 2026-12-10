@@ -55,15 +55,16 @@ func encodeJSON(w http.ResponseWriter, v any) error {
 // With output set it answers; with `continue` it dispatches in the background
 // and passes the request to the next handler.
 type PGSQL struct {
-	Query    string `json:"query,omitempty"`
-	Output   string `json:"output,omitempty"`
-	Status   int    `json:"status,omitempty"`
-	Continue bool   `json:"continue,omitempty"`
-	Cluster  string `json:"cluster,omitempty"`
-	Connect  string `json:"connect,omitempty"`
-	Binds    []Bind `json:"binds,omitempty"`
-	Cache    *bool  `json:"cache,omitempty"`
-	decl     bool
+	Query      string `json:"query,omitempty"`
+	Output     string `json:"output,omitempty"`
+	Status     int    `json:"status,omitempty"`
+	Continue   bool   `json:"continue,omitempty"`
+	Cluster    string `json:"cluster,omitempty"`
+	Connect    string `json:"connect,omitempty"`
+	Binds      []Bind `json:"binds,omitempty"`
+	Cache      *bool  `json:"cache,omitempty"`
+	AutoNotify bool   `json:"auto_notify,omitempty"`
+	decl       bool
 
 	// Pool sizing overrides for dedicated clusters opened via `connect`.
 	PoolMaxOpen     int
@@ -398,6 +399,15 @@ func (m *PGSQL) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.Errf("cache: %v", err)
 			}
 			m.Cache = &v
+		case "auto_notify":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			v, err := strconv.ParseBool(d.Val())
+			if err != nil {
+				return d.Errf("auto_notify: %v", err)
+			}
+			m.AutoNotify = v
 		case "status":
 			if !d.NextArg() {
 				return d.ArgErr()
@@ -512,6 +522,7 @@ func (m *PGSQL) Provision(ctx caddy.Context) error {
 			CacheTTL:        5 * time.Second,
 			CacheMax:        100,
 			Timeout:         30 * time.Second,
+			AutoNotify:      m.AutoNotify,
 			PoolMaxOpen:     m.PoolMaxOpen,
 			PoolMaxIdle:     m.PoolMaxIdle,
 			PoolMaxLifetime: m.PoolMaxLifetime,

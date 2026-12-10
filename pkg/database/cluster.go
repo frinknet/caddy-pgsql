@@ -15,6 +15,7 @@ import (
 	"github.com/frinknet/caddy-pgsql/pkg/cache"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/jackc/pgx/v5"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -39,14 +40,29 @@ type Cluster struct {
 	stmts  sync.Map
 
 	closed atomic.Bool
+
+	// Listener for NOTIFY-based cache invalidation from external writers.
+	dsn           string
+	notifyChannel string
+	notifyCancel  context.CancelFunc
+	notifyDone    chan struct{}
+	// tables maps a table name to its schema, so the NOTIFY listener can
+	// bump the correct schema's generation counter from a Hasura-compatible
+	// event payload (table name in the JSON).
+	tables sync.Map
 }
 
 // NewCluster creates a new Cluster with the given profile.
 func NewCluster(profile Profile) *Cluster {
+	notifyChannel := profile.NotifyChannel
+	if notifyChannel == "" {
+		notifyChannel = DefaultNotifyChannel
+	}
 	return &Cluster{
-		profile:  profile,
-		writable: map[string]bool{},
-		gens:     sync.Map{},
+		profile:       profile,
+		writable:      map[string]bool{},
+		gens:          sync.Map{},
+		notifyChannel: notifyChannel,
 	}
 }
 
@@ -63,6 +79,9 @@ func (c *Cluster) OpenAnchor(ctx context.Context, dsn string) error {
 	}
 
 	c.anchor = anchor
+
+	// Store the DSN so the NOTIFY listener can open a dedicated connection.
+	c.dsn = dsn
 
 	// Set pool sizes. Defaults: open = min(NumCPU, 8)*2 + 1, idle = open/2,
 	// lifetime = 30m so stale connections get recycled.
@@ -100,11 +119,52 @@ func (c *Cluster) OpenAnchor(ctx context.Context, dsn string) error {
 		}
 	}
 
+	// Always record the NOTIFY channel so WriteStmt can emit NOTIFY on writes
+	// (invalidating other instances/listeners).
+	c.notifyChannel = c.profile.NotifyChannel
+	if c.notifyChannel == "" {
+		c.notifyChannel = DefaultNotifyChannel
+	}
+
+	// Start the NOTIFY listener so external writers can invalidate cached
+	// reads via LISTEN/NOTIFY. Listening is on by default whenever the cluster
+	// is open — invalidation is available even when this cluster's own read
+	// cache is disabled (e.g. caddy-graphql manages its own caching but still
+	// needs invalidation signals). External writers emit NOTIFY on the channel
+	// (payload = schema name, or empty for the cluster-wide counter), which
+	// bumps the generation counter and changes cache keys immediately — no
+	// waiting for TTL expiry.
+	nctx, cancel := context.WithCancel(context.Background())
+	c.notifyCancel = cancel
+	c.notifyDone = make(chan struct{})
+	go c.listenForNotifications(nctx)
+
 	// Create the sharded LRU cache when the profile opts in. Sharding removes
 	// the single-mutex contention on concurrent cache reads (Gets) and writes
 	// (Puts).
 	if c.profile.CacheTTL > 0 && c.profile.CacheMax > 0 {
 		c.cache = cache.NewSharded(c.profile.CacheMax)
+	}
+
+	// AutoNotify creates PostgreSQL triggers on every base table that emit
+	// NOTIFY on INSERT/UPDATE/DELETE, so external writers invalidate cached
+	// reads without manually emitting NOTIFY. Opt-in: creating triggers is DDL
+	// and should be deliberate. Triggers are idempotent (CREATE OR REPLACE
+	// FUNCTION, DROP TRIGGER IF EXISTS), so config reloads are safe.
+	if c.profile.AutoNotify {
+		tableSchemas, err := IntrospectTableSchemas(ctx, anchor)
+		if err != nil {
+			anchor.Close()
+			return fmt.Errorf("pgsql: introspect tables for auto-notify: %w", err)
+		}
+		for _, ts := range tableSchemas {
+			c.tables.Store(ts.Table, ts.Schema)
+		}
+		ddl := notifyTriggerSQL(c.notifyChannel, tableSchemas)
+		if _, err := anchor.ExecContext(ctx, ddl); err != nil {
+			anchor.Close()
+			return fmt.Errorf("pgsql: create notify triggers: %w", err)
+		}
 	}
 
 	return nil
@@ -237,6 +297,10 @@ func (c *Cluster) WriteStmt(ctx context.Context, schema, sqlText string, args []
 		if err != nil {
 			return nil, fmt.Errorf("pgsql: write query scan: %w", err)
 		}
+		// Bump generation counter and notify listeners (other instances,
+		// external consumers) that this schema changed.
+		c.bumpGen(schema)
+		c.notifyWrite(schema, ctx)
 		return &BatchResult{Affected: int64(len(rowsData)), HasRows: true, Rows: rowsData}, nil
 	}
 
@@ -252,14 +316,34 @@ func (c *Cluster) WriteStmt(ctx context.Context, schema, sqlText string, args []
 
 	// Bump generation counter
 	c.bumpGen(schema)
+	c.notifyWrite(schema, ctx)
 
 	return &BatchResult{Affected: affected, HasRows: false}, nil
+}
+
+// notifyWrite emits a NOTIFY on the invalidation channel so other instances
+// and listeners bump their generation counters and invalidate cached reads.
+func (c *Cluster) notifyWrite(schema string, ctx context.Context) {
+	if c.notifyChannel == "" {
+		return
+	}
+	// Best-effort: a failed NOTIFY shouldn't fail the write. The TTL still
+	// bounds staleness, and the listener reconnects on its own. Empty payload
+	// bumps the cluster-wide counter on other instances — safe, just less
+	// precise than a schema-specific bump.
+	_, _ = c.anchor.ExecContext(ctx, "NOTIFY "+c.notifyChannel+", ''")
 }
 
 // GenFor returns the generation counter of a schema, creating one on demand.
 func (c *Cluster) GenFor(schema string) *atomic.Uint64 {
 	g, _ := c.gens.LoadOrStore(schema, new(atomic.Uint64))
 	return g.(*atomic.Uint64)
+}
+
+// NotifyChannel returns the LISTEN/NOTIFY channel name used for cache
+// invalidation.
+func (c *Cluster) NotifyChannel() string {
+	return c.notifyChannel
 }
 
 // Gen returns the cluster-wide anon generation counter.
@@ -297,6 +381,83 @@ func (c *Cluster) bumpGen(schema string) {
 	g.(*atomic.Uint64).Add(1)
 }
 
+// listenForNotifications listens for NOTIFY messages on the invalidation
+// channel and bumps the relevant generation counter. External writers emit
+// NOTIFY with a Hasura-compatible JSON payload ({"table": "...", "op": "...",
+// "data": ..., "old": ...}); the listener parses the table name, looks up its
+// schema, and bumps that schema's generation counter. A payload that isn't
+// valid JSON (e.g. a manual NOTIFY with empty payload) bumps the cluster-wide
+// anon counter. Reconnects with backoff if the listener connection drops.
+func (c *Cluster) listenForNotifications(ctx context.Context) {
+	defer close(c.notifyDone)
+	const backoff = 2 * time.Second
+
+	for {
+		if c.closed.Load() {
+			return
+		}
+
+		conn, err := pgx.Connect(ctx, c.dsn)
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			continue
+		}
+
+		if _, err := conn.Exec(ctx, "LISTEN "+c.notifyChannel); err != nil {
+			conn.Close(ctx)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			continue
+		}
+
+		for {
+			select {
+			case <-ctx.Done():
+				conn.Close(ctx)
+				return
+			default:
+			}
+
+			n, err := conn.WaitForNotification(ctx)
+			if err != nil {
+				conn.Close(ctx)
+				break // reconnect
+			}
+			if n != nil {
+				c.handleNotify(n.Payload)
+			}
+		}
+	}
+}
+
+// handleNotify parses a NOTIFY payload and bumps the relevant generation
+// counter. A Hasura-compatible JSON payload names the table; the listener
+// always bumps the cluster-wide anon counter (invalidating schema-less reads)
+// and, when the table maps to a known schema, bumps that schema's counter too
+// (invalidating schema-specific reads). Any other payload (empty string,
+// manual NOTIFY, invalid JSON) bumps only the cluster-wide anon counter.
+func (c *Cluster) handleNotify(payload string) {
+	event, err := ParseNotifyEvent(payload)
+	if err != nil || event.Table == "" {
+		// Not a Hasura event (e.g. manual NOTIFY ''): bump anon only.
+		c.bumpGen("")
+		return
+	}
+	// Always bump anon so schema-less reads (keyed on anon) are invalidated.
+	c.bumpGen("")
+	// If we know the table's schema, bump that schema too for schema-specific reads.
+	if schema, ok := c.tables.Load(event.Table); ok {
+		c.bumpGen(schema.(string))
+	}
+}
+
 // Writable returns whether the cluster accepts writes.
 func (c *Cluster) Writable() map[string]bool {
 	c.mu.Lock()
@@ -316,6 +477,11 @@ func (c *Cluster) Anchor() *sql.DB {
 // Close closes the anchor pool. closed is an atomic Bool so Close is idempotent.
 func (c *Cluster) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
+		// Stop the NOTIFY listener goroutine.
+		if c.notifyCancel != nil {
+			c.notifyCancel()
+			<-c.notifyDone
+		}
 		c.stmts.Range(func(_, value any) bool {
 			value.(*sql.Stmt).Close()
 			return true

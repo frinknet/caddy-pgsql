@@ -73,6 +73,79 @@ pgsql {
   off for writes and non-cacheable plans. An explicit `cache true`/`cache false`
   overrides the plan-based default.
 
+## Cache invalidation from external writers
+
+Cached reads are invalidated in two ways:
+
+1. **Writes through this server** — every successful `INSERT`/`UPDATE`/`DELETE`
+   bumps the per-schema generation counter and emits a `NOTIFY` on the
+   invalidation channel, so other instances and listeners invalidate their
+   cached reads immediately.
+2. **External writers via `NOTIFY`** — the cluster listens on the
+   `pgsql_cache_invalidate` channel (configurable via `NotifyChannel` in the
+   `Profile`). Any client can run
+   `NOTIFY pgsql_cache_invalidate, ''` after committing a write;
+   the listener bumps the cluster-wide counter and invalidates all cached
+   reads instantly — no waiting for `CacheTTL` to expire. The listener also
+   accepts Hasura-compatible JSON payloads (`{"table":"...","op":"...","data":...,"old":...}`)
+   and bumps both `anon` and the affected schema's counter.
+
+Listening starts automatically whenever the cluster is open. `NotifyChannel`
+defaults to `pgsql_cache_invalidate` when empty. To opt out of invalidation
+entirely, don't configure the cache (`CacheTTL` or `CacheMax` unset) or use
+`cache false` on the handler so reads bypass the cache.
+
+**Writer contract:** external clients that write to the database should emit
+`NOTIFY` on this channel after committing. Without NOTIFY (or database
+triggers), external writes are only invalidated when `CacheTTL` expires.
+
+### For caddy-graphql consumers
+
+`clusterRuntime` exposes two methods for cache-aware consumers:
+
+- `GenFor(schema string) uint64` — current generation counter for a schema.
+  Key cached query results by (sql, args, generation); when the counter bumps,
+  cached entries are stale.
+- `NotifyChannel() string` — the LISTEN/NOTIFY channel name. Listen on this
+  channel to learn when writes occur and invalidate caches immediately.
+
+### Auto-notify triggers (Hasura-compatible)
+
+For complete invalidation without relying on external writers to emit
+`NOTIFY`, enable `auto_notify` on a handler (or `AutoNotify: true` in the
+`Profile`). On cluster open, the server introspects `information_schema` and
+creates a PostgreSQL trigger function + statement-level triggers on every base
+table. Any INSERT/UPDATE/DELETE — from this server or any external client —
+fires the trigger, which emits `NOTIFY pgsql_cache_invalidate` with a
+Hasura-compatible JSON payload:
+
+```json
+{"table":"items","op":"INSERT","data":{"id":1},"old":null}
+```
+
+The listener parses the payload, bumps the cluster-wide `anon` counter
+(invalidating schema-less reads) and, when the table maps to a known schema,
+bumps that schema's counter too (invalidating schema-specific reads).
+
+Triggers are idempotent (`CREATE OR REPLACE FUNCTION`, `DROP TRIGGER IF
+EXISTS`), so config reloads are safe. Opt-in: creating triggers is DDL and
+should be deliberate.
+
+Caddyfile example:
+
+```caddyfile
+pgsql {
+    connect "postgres://..."
+    query   "SELECT * FROM items"
+    cache   true
+    auto_notify true
+}
+```
+
+**Hasura wire compatibility:** the NOTIFY payload shape matches Hasura's
+event trigger format (`table`, `op`, `data`, `old`), so tools built for
+Hasura's `skor` can consume our notifications directly.
+
 ## Placeholders
 
 PostgreSQL uses `$1, $2, ...` positional parameters. Bind values are resolved

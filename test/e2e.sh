@@ -87,6 +87,15 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 			output json
 		}
 	}
+	handle /items-auto {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "SELECT id, label FROM items ORDER BY id"
+			output json
+			cache true
+			auto_notify true
+		}
+	}
 	handle /add {
 		pgsql {
 			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
@@ -309,7 +318,45 @@ check_code "/items-cached returns 200" 200 "$code"
 check "cached rows present" '"first"' "$(cat "$TMP/last.out")"
 
 echo ""
-echo "=== Test 11: DDL + write + read on new table ==="
+echo "=== Test 11: external write + NOTIFY invalidates cached read ==="
+# Warm the cache on /items-cached (cache on by default)
+code=$(fetch /items-cached)
+check_code "/items-cached returns 200" 200 "$code"
+check "cached rows present" '"first"' "$(cat "$TMP/last.out")"
+
+# External client writes directly to PG and emits NOTIFY — outside this server
+docker exec -e PGPASSWORD=pgsql -i "$PG_NAME" psql -U pguser -d e2e >/dev/null 2>&1 <<'SQL'
+INSERT INTO items (label) VALUES ('notify-invalidate');
+NOTIFY pgsql_cache_invalidate, '';
+SQL
+
+# Fetch cached read immediately — within the 5s TTL window. Without NOTIFY
+# invalidation this would still return stale cached rows and the check below
+# would fail.
+code=$(fetch /items-cached)
+check_code "/items-cached after NOTIFY returns 200" 200 "$code"
+check "cached read reflects external write" 'notify-invalidate' "$(cat "$TMP/last.out")"
+
+echo ""
+echo "=== Test 12: auto-notify trigger invalidates cached read ==="
+# /items-auto has cache on + auto_notify true: triggers emit NOTIFY on writes
+code=$(fetch /items-auto)
+check_code "/items-auto returns 200" 200 "$code"
+check "auto-cached rows present" '"first"' "$(cat "$TMP/last.out")"
+
+# External client writes directly to PG — the trigger auto-emits NOTIFY
+docker exec -e PGPASSWORD=pgsql -i "$PG_NAME" psql -U pguser -d e2e >/dev/null 2>&1 <<'SQL'
+INSERT INTO items (label) VALUES ('auto-notify-trigger');
+SQL
+
+# Fetch cached read immediately — within the 5s TTL window. Without the
+# auto-notify trigger, this would return stale cached rows and fail.
+code=$(fetch /items-auto)
+check_code "/items-auto after auto-trigger returns 200" 200 "$code"
+check "auto-cached read reflects trigger write" 'auto-notify-trigger' "$(cat "$TMP/last.out")"
+
+echo ""
+echo "=== Test 13: DDL + write + read on new table ==="
 code=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:$PORT/ddl 2>/dev/null)
 check_code "DDL returns 204" 204 "$code"
 code=$(fetch /ddl-insert)
@@ -319,12 +366,12 @@ check_code "DDL select returns 200" 200 "$code"
 check "ddl row present" 'ddl-row' "$(cat "$TMP/last.out")"
 
 echo ""
-echo "=== Test 12: continue handler ==="
+echo "=== Test 14: continue handler ==="
 code=$(fetch /continue)
 check_code "/continue returns 200" 200 "$code"
 
 echo ""
-echo "=== Test 13: repeated reads all 200 ==="
+echo "=== Test 15: repeated reads all 200 ==="
 fail=0
 for i in $(seq 1 20); do
 	code=$(fetch /items)
@@ -342,7 +389,7 @@ else
 fi
 
 echo ""
-echo "=== Test 14: invalid SQL returns 500 with error body ==="
+echo "=== Test 16: invalid SQL returns 500 with error body ==="
 code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" "http://127.0.0.1:$PORT/items" 2>/dev/null)
 # /items uses valid SQL, so instead test a bad query via a one-off container config
 cat > "$TMP/bad-sql.Caddyfile" << 'CADDYFILE'
@@ -378,7 +425,7 @@ check "error body present" '"error"' "$(cat "$TMP/last.out")"
 docker rm -f caddypgsql-e2e-bad >/dev/null 2>&1 || true
 
 echo ""
-echo "=== Test 15: multiple sequential writes increment count ==="
+echo "=== Test 17: multiple sequential writes increment count ==="
 # Get baseline count
 code=$(fetch /count)
 check_code "/count returns 200" 200 "$code"
@@ -395,7 +442,7 @@ after=$(grep -o '"cnt":[0-9]*' "$TMP/last.out" | head -1 | cut -d: -f2)
 check "count increased by 3" "$((baseline + 3))" "$after"
 
 echo ""
-echo "=== Test 16: read after multiple writes reflects all rows ==="
+echo "=== Test 18: read after multiple writes reflects all rows ==="
 code=$(fetch /items)
 check_code "/items returns 200" 200 "$code"
 check "e2e-add rows present" 'e2e-add' "$(cat "$TMP/last.out")"
@@ -412,7 +459,7 @@ else
 fi
 
 echo ""
-echo "=== Test 17: continue handler writes data visible to read ==="
+echo "=== Test 19: continue handler writes data visible to read ==="
 code=$(fetch /continue)
 check_code "/continue returns 200" 200 "$code"
 # /continue runs SELECT 'ok' AS health (no write), so /items count shouldn't change
@@ -422,14 +469,14 @@ after2=$(grep -o '"cnt":[0-9]*' "$TMP/last.out" | head -1 | cut -d: -f2)
 check "continue did not change count" "$after" "$after2"
 
 echo ""
-echo "=== Test 18: XML output on single row ==="
+echo "=== Test 20: XML output on single row ==="
 code=$(fetch /items.xml)
 check_code "/items.xml returns 200" 200 "$code"
 check "XML response root" '<response>' "$(cat "$TMP/last.out")"
 check "XML row element" '<row>' "$(cat "$TMP/last.out")"
 
 echo ""
-echo "=== Test 19: dynamic output returns content_type from row ==="
+echo "=== Test 21: dynamic output returns content_type from row ==="
 cat > "$TMP/dyn.Caddyfile" << 'CADDYFILE'
 {
 	admin off
@@ -463,7 +510,7 @@ check "dynamic body content" '<b>hi</b>' "$(cat "$TMP/last.out")"
 docker rm -f caddypgsql-e2e-dyn >/dev/null 2>&1 || true
 
 echo ""
-echo "=== Test 20: none output returns affected count on write ==="
+echo "=== Test 22: none output returns affected count on write ==="
 cat > "$TMP/none-write.Caddyfile" << 'CADDYFILE'
 {
 	admin off

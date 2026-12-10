@@ -202,6 +202,42 @@ func TestReadOnlyWriteStmtRejected(t *testing.T) {
 	}
 }
 
+func TestClusterRuntimeGenFor(t *testing.T) {
+	c := dbpkg.NewCluster(dbpkg.Profile{CacheTTL: time.Minute, CacheMax: 100, Timeout: time.Second})
+	r := &clusterRuntime{cluster: c}
+
+	g1 := r.GenFor("public")
+	g2 := r.GenFor("public")
+	if g1 != g2 {
+		t.Fatal("GenFor should return the same value for the same schema")
+	}
+
+	g3 := r.GenFor("app")
+	if g3 != 0 {
+		t.Fatal("new generation counter should start at 0")
+	}
+}
+
+func TestClusterRuntimeNotifyChannel(t *testing.T) {
+	c := dbpkg.NewCluster(dbpkg.Profile{CacheTTL: time.Minute, CacheMax: 100, Timeout: time.Second})
+	r := &clusterRuntime{cluster: c}
+
+	if r.NotifyChannel() != dbpkg.DefaultNotifyChannel {
+		t.Errorf("NotifyChannel = %q, want %q", r.NotifyChannel(), dbpkg.DefaultNotifyChannel)
+	}
+
+	c2 := dbpkg.NewCluster(dbpkg.Profile{
+		CacheTTL:      time.Minute,
+		CacheMax:      100,
+		Timeout:       time.Second,
+		NotifyChannel: "custom_channel",
+	})
+	r2 := &clusterRuntime{cluster: c2}
+	if r2.NotifyChannel() != "custom_channel" {
+		t.Errorf("NotifyChannel = %q, want %q", r2.NotifyChannel(), "custom_channel")
+	}
+}
+
 func TestParseBindsNil(t *testing.T) {
 	m := &PGSQL{Binds: nil}
 	if err := m.parseBinds(); err != nil {

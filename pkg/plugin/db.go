@@ -164,6 +164,21 @@ func (r *clusterRuntime) WriteStmt(ctx context.Context, schema, sqlText string, 
 	return r.cluster.WriteStmt(ctx, schema, sqlText, args, returnsRows)
 }
 
+// GenFor returns the current generation counter for a schema. Consumers such
+// as caddy-graphql use this to key cached query results — when the counter
+// bumps (from a write through this server or a NOTIFY from an external
+// writer), cached entries keyed by the old generation are stale.
+func (r *clusterRuntime) GenFor(schema string) uint64 {
+	return r.cluster.GenFor(schema).Load()
+}
+
+// NotifyChannel returns the LISTEN/NOTIFY channel name used for cache
+// invalidation. Consumers can LISTEN on this channel to learn when writes
+// occur and invalidate their caches immediately.
+func (r *clusterRuntime) NotifyChannel() string {
+	return r.cluster.NotifyChannel()
+}
+
 // QueryCached runs the SQL statement with optional caching.
 func (r *clusterRuntime) QueryCached(ctx context.Context, schemas []string, sqlText string, args []any) ([]map[string]any, error) {
 	if r.closed.Load() {

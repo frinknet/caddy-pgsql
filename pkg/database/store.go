@@ -48,7 +48,18 @@ type Profile struct {
 	PoolMaxIdle     int
 	PoolMaxLifetime time.Duration
 	SyncCommit      bool // when false, sets synchronous_commit = off for faster writes
+	// NotifyChannel is the LISTEN/NOTIFY channel used for cache invalidation
+	// from external writers. Defaults to DefaultNotifyChannel when empty.
+	// Listening starts automatically whenever the cluster is open.
+	NotifyChannel string
+	// AutoNotify creates PostgreSQL triggers on every base table that emit
+	// NOTIFY on INSERT/UPDATE/DELETE, so external writers invalidate cached
+	// reads without manually emitting NOTIFY. Opt-in: creating triggers is
+	// DDL and should be deliberate.
+	AutoNotify bool
 }
+
+const DefaultNotifyChannel = "pgsql_cache_invalidate"
 
 func (p Profile) deadline(ctx context.Context) (context.Context, context.CancelFunc) {
 	if p.Timeout <= 0 {
