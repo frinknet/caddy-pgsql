@@ -10,6 +10,7 @@ consumer's `Site`/`Runtime`/`Dialect` contract.
 |---|---|---|
 | `pgsql` | App | Owns connection pools per declared database cluster. |
 | `http.handlers.pgsql` | HTTP handler | Runs one SQL statement per request against a named cluster. |
+| `graphql.backends.pgsql` | GraphQL backend | Adapts a pgsql cluster for `caddy-graphql` (module ID `graphql.backends.pgsql`). |
 
 ## Caddyfile
 
@@ -178,6 +179,50 @@ By default `synchronous_commit = off` is set on each cluster, so commits do not
 wait for WAL flush. This significantly improves write throughput at the cost of
 losing up to `wal_writer_delay` of data on crash. Set `SyncCommit: true` in the
 `Profile` to require fsync on every commit.
+
+## GraphQL backend: `graphql.backends.pgsql`
+
+`caddy-pgsql` registers a Caddy module in the `graphql.backends` namespace so
+`caddy-graphql` can borrow its connection pool. Build Caddy with both plugins:
+
+```sh
+xcaddy build \
+  --with github.com/frinknet/caddy-graphql \
+  --with github.com/frinknet/caddy-pgsql
+```
+
+The backend module ID is `graphql.backends.pgsql`. It implements
+`gqlplugin.Backend`: `Dialect()` returns `graphql.Postgres`,
+`CanonicalSchema` resolves schema names against the cluster, `Anchor()` exposes
+the borrowed `*sql.DB` for introspection, and `Runtime()` adapts the cluster's
+`QueryCached`/`WriteStmt`/`GenFor` to `graphql.Runtime`.
+
+Configure it in the Caddyfile graphql block:
+
+```caddyfile
+pgsql main {
+   connect "host=localhost user=postgres dbname=notes sslmode=disable"
+   readonly false
+}
+
+localhost:8080 {
+   graphql {
+      backends {
+         pgsql {
+            database main
+         }
+      }
+      expose app.notes {
+         reads  anonymous user
+         writes user
+      }
+      role anonymous
+   }
+}
+```
+
+Without `graphql.backends.pgsql` registered, `caddy-graphql` cannot resolve a
+`pgsql` backend and config load fails with "no backends configured".
 
 ## Building
 

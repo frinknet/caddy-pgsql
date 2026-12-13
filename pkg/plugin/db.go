@@ -2,19 +2,51 @@ package plugin
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"go.uber.org/zap"
 
 	dbpkg "github.com/frinknet/caddy-pgsql/pkg/database"
 )
+
+// clusterDecl is one declared cluster: a name, its DSN, and its defaults.
+type clusterDecl struct {
+	name     string
+	dsn      string
+	readOnly bool
+	profile  dbpkg.Profile
+}
+
+var (
+	pendingMu       sync.Mutex
+	pendingClusters []*clusterDecl
+	pendingEngine   *EngineConfig
+)
+
+// recordCluster files a cluster declaration from the global pgsql block.
+// Provision drains the list and opens each cluster.
+func recordCluster(decl *clusterDecl) {
+	pendingMu.Lock()
+	pendingClusters = append(pendingClusters, decl)
+	pendingMu.Unlock()
+}
+
+// takeClusters drains the recorded cluster declarations.
+func takeClusters() []*clusterDecl {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	out := pendingClusters
+	pendingClusters = nil
+	return out
+}
 
 // Engine is the app: it owns clusters, declares databases, and serves
 // queries/updates against them.
@@ -56,6 +88,34 @@ func (Engine) CaddyModule() caddy.ModuleInfo {
 // Provision runs on every config reload. Start/Stop are no-ops.
 func (m *Engine) Provision(ctx caddy.Context) error {
 	m.log = ctx.Logger(m)
+
+	pendingMu.Lock()
+	engine := pendingEngine
+	pendingEngine = nil
+	clusters := pendingClusters
+	pendingClusters = nil
+	pendingMu.Unlock()
+
+	if engine != nil {
+		m.engine = *engine
+	}
+
+	for _, decl := range clusters {
+		profile := decl.profile
+		if profile.CacheTTL == 0 && m.engine.CacheTTL > 0 {
+			profile.CacheTTL = m.engine.CacheTTL
+		}
+		if profile.CacheMax == 0 && m.engine.CacheMax > 0 {
+			profile.CacheMax = m.engine.CacheMax
+		}
+		if profile.Timeout == 0 && m.engine.Timeout > 0 {
+			profile.Timeout = m.engine.Timeout
+		}
+		if err := m.OpenCluster(ctx, decl.name, decl.dsn, decl.readOnly, profile); err != nil {
+			return fmt.Errorf("pgsql: open cluster %q: %w", decl.name, err)
+		}
+	}
+
 	return nil
 }
 
@@ -135,17 +195,19 @@ func (m *Engine) OpenCluster(ctx context.Context, name, dsn string, readOnly boo
 	return nil
 }
 
-// CanonicalSchema resolves a schema name case-insensitively.
+// CanonicalSchema resolves a schema name case-insensitively. PostgreSQL
+// clusters can access every schema in the connected database, so any
+// non-empty name is accepted as-is.
 func (r *clusterRuntime) CanonicalSchema(name string) (string, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	lower := strings.ToLower(name)
-	for _, s := range r.schemas {
-		if strings.EqualFold(s, lower) {
-			return s, true
-		}
+	if name == "" {
+		return "", false
 	}
-	return "", false
+	return name, true
+}
+
+// Anchor returns the borrowed *sql.DB for introspection.
+func (r *clusterRuntime) Anchor() *sql.DB {
+	return r.cluster.Anchor()
 }
 
 // Cluster returns the underlying database.Cluster.
@@ -212,55 +274,140 @@ func (m *Engine) Site(clusterName string) interface{} {
 }
 
 // ParseGlobalOption parses a top-level pgsql block in the Caddyfile.
-// It parses engine defaults: cache_ttl, cache_max, timeout.
+// It parses engine defaults: cache_ttl, cache_max, timeout, and database
+// declarations: database <name> { connect "<dsn>" [readonly] ... }.
 func ParseGlobalOption(d *caddyfile.Dispenser, _ any) (any, error) {
-	var (
-		cacheTTL string
-		cacheMax string
-		timeout  string
-	)
+	// Consume the "pgsql" option name itself.
+	if !d.Next() {
+		return nil, d.ArgErr()
+	}
+	engine := EngineConfig{}
 	for d.Next() {
 		switch d.Val() {
+		case "{", "}":
+			// Skip braces
 		case "cache_ttl":
 			if !d.NextArg() {
 				return nil, d.ArgErr()
 			}
-			cacheTTL = d.Val()
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil {
+				return nil, fmt.Errorf("pgsql: invalid cache_ttl %q: %w", d.Val(), err)
+			}
+			engine.CacheTTL = dur
 		case "cache_max":
 			if !d.NextArg() {
 				return nil, d.ArgErr()
 			}
-			cacheMax = d.Val()
+			n, err := strconv.Atoi(d.Val())
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("pgsql: invalid cache_max %q", d.Val())
+			}
+			engine.CacheMax = n
 		case "timeout":
 			if !d.NextArg() {
 				return nil, d.ArgErr()
 			}
-			timeout = d.Val()
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil {
+				return nil, fmt.Errorf("pgsql: invalid timeout %q: %w", d.Val(), err)
+			}
+			engine.Timeout = dur
+		case "database":
+			decl, err := parseClusterBody(d, &engine)
+			if err != nil {
+				return nil, err
+			}
+			recordCluster(decl)
 		default:
 			return nil, d.Errf("unknown pgsql option %q", d.Val())
 		}
 	}
-	engine := EngineConfig{}
-	if cacheTTL != "" {
-		dur, err := caddy.ParseDuration(cacheTTL)
-		if err != nil {
-			return nil, fmt.Errorf("pgsql: invalid cache_ttl %q: %w", cacheTTL, err)
-		}
-		engine.CacheTTL = dur
+
+	pendingMu.Lock()
+	pendingEngine = &engine
+	pendingMu.Unlock()
+
+	return httpcaddyfile.App{
+		Name:  "pgsql",
+		Value: []byte("{}"),
+	}, nil
+}
+
+// parseClusterBody parses a `database <name> { connect ... }` block.
+// The dispenser is positioned at the `database` token.
+func parseClusterBody(d *caddyfile.Dispenser, engine *EngineConfig) (*clusterDecl, error) {
+	if !d.NextArg() {
+		return nil, d.ArgErr()
 	}
-	if cacheMax != "" {
-		n, err := strconv.Atoi(cacheMax)
-		if err != nil || n < 0 {
-			return nil, fmt.Errorf("pgsql: invalid cache_max %q", cacheMax)
-		}
-		engine.CacheMax = n
+	name := d.Val()
+	if name == "" {
+		return nil, d.Errf("pgsql: database name must not be empty")
 	}
-	if timeout != "" {
-		dur, err := caddy.ParseDuration(timeout)
-		if err != nil {
-			return nil, fmt.Errorf("pgsql: invalid timeout %q: %w", timeout, err)
-		}
-		engine.Timeout = dur
+
+	decl := &clusterDecl{
+		name:    name,
+		profile: engine.profileFor(nil),
 	}
-	return engine, nil
+
+	// d is at "{". Consume it, then read options until "}".
+	if !d.Next() || d.Val() != "{" {
+		return nil, d.Errf("pgsql: database %q requires a { ... } block", name)
+	}
+	for d.Next() {
+		if d.Val() == "}" {
+			break
+		}
+		switch d.Val() {
+		case "connect":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			decl.dsn = d.Val()
+		case "readonly":
+			decl.readOnly = true
+		case "cache_ttl":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil {
+				return nil, d.Errf("pgsql: invalid cache_ttl %q: %w", d.Val(), err)
+			}
+			decl.profile.CacheTTL = dur
+		case "cache_max":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			n, err := strconv.Atoi(d.Val())
+			if err != nil || n < 0 {
+				return nil, d.Errf("pgsql: invalid cache_max %q", d.Val())
+			}
+			decl.profile.CacheMax = n
+		case "timeout":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil {
+				return nil, d.Errf("pgsql: invalid timeout %q: %w", d.Val(), err)
+			}
+			decl.profile.Timeout = dur
+		default:
+			return nil, d.Errf("pgsql: unknown database option %q", d.Val())
+		}
+	}
+	if decl.dsn == "" {
+		return nil, d.Errf("pgsql: database %q requires connect", name)
+	}
+	return decl, nil
+}
+
+// profileFor returns a Profile with the engine's defaults applied.
+func (e EngineConfig) profileFor(_ *dbpkg.Profile) dbpkg.Profile {
+	return dbpkg.Profile{
+		CacheTTL: e.CacheTTL,
+		CacheMax: e.CacheMax,
+		Timeout:  e.Timeout,
+	}
 }

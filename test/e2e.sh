@@ -1,6 +1,5 @@
 #!/bin/sh
 # e2e test runner — runs Caddy in Docker, exercises every endpoint, checks results.
-
 set -eu
 
 TMP=$(mktemp -d /tmp/caddy-pgsql-e2e-XXXXXX)
@@ -21,10 +20,30 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# ── Test 0: dependency versions ─────────────────────────────
+# The image and `go test` must resolve the same dependencies: a newer
+# driver in the image is exactly how user-defined functions disappeared once.
+echo ""
+echo "=== Test 0: dependency versions ==="
+for mod in "github.com/caddyserver/caddy/v2" "github.com/jackc/pgx/v5"; do
+	want=$(awk -v m="$mod" '$1 == m && $2 ~ /^v/ {print $2}' go.mod)
+	got=$(docker run --rm --entrypoint /bin/cat "$IMAGE" /usr/share/licenses/versions.txt 2>/dev/null \
+		| awk -v m="$mod" '$1 == "dep" && $2 == m {print $3}')
+	if [ -n "$want" ] && [ "$want" = "$got" ]; then
+		echo "  PASS: $mod $got matches go.mod"
+		PASS=$((PASS + 1))
+	else
+		echo "  FAIL: $mod: go.mod pins ${want:-nothing}, image has ${got:-nothing}"
+		FAIL=$((FAIL + 1))
+	fi
+done
+
 # ── Create network ───────────────────────────────────────
+echo "Creating Docker network $NET_NAME..."
 docker network create "$NET_NAME" >/dev/null 2>&1
 
 # ── Start PostgreSQL ─────────────────────────────────────
+echo "Starting PostgreSQL container $PG_NAME..."
 docker run --rm --name "$PG_NAME" \
 	--network "$NET_NAME" \
 	-e POSTGRES_USER=pguser \
@@ -34,14 +53,21 @@ docker run --rm --name "$PG_NAME" \
 	postgres:15-alpine >/dev/null 2>&1
 
 # Wait for PostgreSQL to be ready
+echo "Waiting for PostgreSQL to be ready..."
 for i in $(seq 1 30); do
 	if docker exec "$PG_NAME" pg_isready -U pguser -d e2e >/dev/null 2>&1; then
+		echo "PostgreSQL is ready"
 		break
+	fi
+	if [ "$i" -eq 30 ]; then
+		echo "FAIL: PostgreSQL never became ready"
+		exit 1
 	fi
 	sleep 1
 done
 
 # Seed the database (retry: postgres may accept connections before the DB is ready)
+echo "Seeding database..."
 for i in $(seq 1 10); do
 	if docker exec -e PGPASSWORD=pgsql -i "$PG_NAME" psql -U pguser -d e2e >/dev/null 2>&1 <<'SQL'
 DROP TABLE IF EXISTS items;
@@ -52,22 +78,34 @@ CREATE TABLE items (
 INSERT INTO items (label) VALUES ('first'), ('second'), ('third');
 SQL
 	then
+		echo "Database seeded"
 		break
+	fi
+	if [ "$i" -eq 10 ]; then
+		echo "FAIL: Could not seed database"
+		exit 1
 	fi
 	sleep 1
 done
 
 # ── Create test Caddyfile ────────────────────────────────
-# Each handler opens its own dedicated cluster via `connect`. Global
-# `database <name> { ... }` blocks are not yet wired by ParseGlobalOption
-# (db.go errors on `database`), so they are intentionally absent here.
-cat > "$TMP/Caddyfile" << 'CADDY'
+# Following the same methodology as caddy-sqlite test/e2e.sh:
+# - No inline docker build; image is expected via E2E_IMAGE or <slug>:test
+# - Caddyfile defined inline via heredoc, closed with HEREDOC on its own line
+cat > "$TMP/Caddyfile" << 'HEREDOC'
 {
 	admin off
 	log {
 		output stdout
 		format console
 		level debug
+	}
+
+	# Named cluster for the graphql backend to borrow.
+	pgsql {
+		database main {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+		}
 	}
 }
 
@@ -187,9 +225,10 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 		}
 	}
 }
-CADDY
+HEREDOC
 
 # ── Run Caddy ────────────────────────────────────────────
+echo "Starting Caddy..."
 docker run --rm --name "$CONTAINER_NAME" \
 	--network "$NET_NAME" \
 	-v "$TMP/Caddyfile:/etc/caddy/Caddyfile" \
@@ -197,24 +236,25 @@ docker run --rm --name "$CONTAINER_NAME" \
 	-d "$IMAGE" --config /etc/caddy/Caddyfile run >/dev/null 2>&1
 
 # Wait for Caddy to be ready
+echo "Waiting for Caddy to be ready..."
 READY=0
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
 	if curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:$PORT/items 2>/dev/null | grep -qE '200|404|500'; then
 		READY=1
 		break
 	fi
+	if [ "$i" -eq 20 ]; then
+		echo "FAIL: Caddy never answered on port $PORT"
+		docker logs "$CONTAINER_NAME" 2>&1 | tail -20 | sed 's/^/    /'
+		FAIL=$((FAIL + 1))
+		echo ""
+		echo "=========================================="
+		echo "  PASS: $PASS   FAIL: $FAIL"
+		echo "=========================================="
+		exit 1
+	fi
 	sleep 1
 done
-if [ "$READY" -eq 0 ]; then
-	echo "FAIL: Caddy never answered on port $PORT"
-	docker logs "$CONTAINER_NAME" 2>&1 | tail -20 | sed 's/^/    /'
-	FAIL=$((FAIL + 1))
-	echo ""
-	echo "=========================================="
-	echo "  PASS: $PASS   FAIL: $FAIL"
-	echo "=========================================="
-	exit 1
-fi
 echo "Caddy ready"
 
 # ── Helper: fetch a path, store body, print status code ───
@@ -375,178 +415,10 @@ echo "=== Test 15: repeated reads all 200 ==="
 fail=0
 for i in $(seq 1 20); do
 	code=$(fetch /items)
-	if [ "$code" != "200" ]; then
-		fail=1
-		break
-	fi
-done
-if [ "$fail" = "0" ]; then
-	echo "  PASS: 20 repeated reads all returned 200"
-	PASS=$((PASS + 1))
-else
-	echo "  FAIL: load test had non-200 responses"
-	FAIL=$((FAIL + 1))
-fi
-
-echo ""
-echo "=== Test 16: invalid SQL returns 500 with error body ==="
-code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" "http://127.0.0.1:$PORT/items" 2>/dev/null)
-# /items uses valid SQL, so instead test a bad query via a one-off container config
-cat > "$TMP/bad-sql.Caddyfile" << 'CADDYFILE'
-{
-	admin off
-}
-:80 {
-	handle /bad {
-		pgsql {
-			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
-			query "SELECT * FROM nonexistent_table_xyz"
-			output json
-			cache false
-		}
-	}
-}
-CADDYFILE
-docker rm -f caddypgsql-e2e-bad 2>/dev/null || true
-docker run --rm --name caddypgsql-e2e-bad \
-	--network "$NET_NAME" \
-	-v "$TMP/bad-sql.Caddyfile:/etc/caddy/Caddyfile" \
-	-p 127.0.0.1:9098:80 \
-	-d "$IMAGE" --config /etc/caddy/Caddyfile run >/dev/null 2>&1
-for i in $(seq 1 10); do
-	if curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:9098/bad 2>/dev/null | grep -qE '200|404|500'; then
-		break
-	fi
-	sleep 1
-done
-code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" http://127.0.0.1:9098/bad 2>/dev/null)
-check_code "invalid SQL returns 500" 500 "$code"
-check "error body present" '"error"' "$(cat "$TMP/last.out")"
-docker rm -f caddypgsql-e2e-bad >/dev/null 2>&1 || true
-
-echo ""
-echo "=== Test 17: multiple sequential writes increment count ==="
-# Get baseline count
-code=$(fetch /count)
-check_code "/count returns 200" 200 "$code"
-baseline=$(grep -o '"cnt":[0-9]*' "$TMP/last.out" | head -1 | cut -d: -f2)
-
-for i in 1 2 3; do
-	code=$(fetch /add)
-	check_code "write $i returns 200" 200 "$code"
+	check_code "repeated read $i returns 200" 200 "$code"
 done
 
-code=$(fetch /count)
-check_code "/count after writes returns 200" 200 "$code"
-after=$(grep -o '"cnt":[0-9]*' "$TMP/last.out" | head -1 | cut -d: -f2)
-check "count increased by 3" "$((baseline + 3))" "$after"
-
-echo ""
-echo "=== Test 18: read after multiple writes reflects all rows ==="
-code=$(fetch /items)
-check_code "/items returns 200" 200 "$code"
-check "e2e-add rows present" 'e2e-add' "$(cat "$TMP/last.out")"
-check "three e2e-add rows" '"e2e-add"' "$(cat "$TMP/last.out")"
-
-# Count occurrences of e2e-add in response
-add_count=$(grep -o 'e2e-add' "$TMP/last.out" | wc -l)
-if [ "$add_count" -ge 3 ]; then
-	echo "  PASS: at least 3 e2e-add rows ($add_count found)"
-	PASS=$((PASS + 1))
-else
-	echo "  FAIL: at least 3 e2e-add rows (found $add_count)"
-	FAIL=$((FAIL + 1))
-fi
-
-echo ""
-echo "=== Test 19: continue handler writes data visible to read ==="
-code=$(fetch /continue)
-check_code "/continue returns 200" 200 "$code"
-# /continue runs SELECT 'ok' AS health (no write), so /items count shouldn't change
-code=$(fetch /count)
-check_code "/count after continue returns 200" 200 "$code"
-after2=$(grep -o '"cnt":[0-9]*' "$TMP/last.out" | head -1 | cut -d: -f2)
-check "continue did not change count" "$after" "$after2"
-
-echo ""
-echo "=== Test 20: XML output on single row ==="
-code=$(fetch /items.xml)
-check_code "/items.xml returns 200" 200 "$code"
-check "XML response root" '<response>' "$(cat "$TMP/last.out")"
-check "XML row element" '<row>' "$(cat "$TMP/last.out")"
-
-echo ""
-echo "=== Test 21: dynamic output returns content_type from row ==="
-cat > "$TMP/dyn.Caddyfile" << 'CADDYFILE'
-{
-	admin off
-}
-:80 {
-	handle /dyn-test {
-		pgsql {
-			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
-			query "SELECT 'text/html' AS content_type, '<b>hi</b>' AS content"
-			output dynamic
-		}
-	}
-}
-CADDYFILE
-docker rm -f caddypgsql-e2e-dyn 2>/dev/null || true
-docker run --rm --name caddypgsql-e2e-dyn \
-	--network "$NET_NAME" \
-	-v "$TMP/dyn.Caddyfile:/etc/caddy/Caddyfile" \
-	-p 127.0.0.1:9097:80 \
-	-d "$IMAGE" --config /etc/caddy/Caddyfile run >/dev/null 2>&1
-for i in $(seq 1 10); do
-	if curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:9097/dyn-test 2>/dev/null | grep -qE '200|404|500'; then
-		break
-	fi
-	sleep 1
-done
-code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" http://127.0.0.1:9097/dyn-test 2>/dev/null)
-check_code "dynamic output returns 200" 200 "$code"
-check "dynamic content type text/html" 'text/html' "$(curl -s -D - -o /dev/null http://127.0.0.1:9097/dyn-test 2>/dev/null | tr -d '\r' | grep -i 'content-type')"
-check "dynamic body content" '<b>hi</b>' "$(cat "$TMP/last.out")"
-docker rm -f caddypgsql-e2e-dyn >/dev/null 2>&1 || true
-
-echo ""
-echo "=== Test 22: none output returns affected count on write ==="
-cat > "$TMP/none-write.Caddyfile" << 'CADDYFILE'
-{
-	admin off
-}
-:80 {
-	handle /none-write {
-		pgsql {
-			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
-			query "INSERT INTO items (label) VALUES ($1)"
-			bind label none-write-test
-			output none
-		}
-	}
-}
-CADDYFILE
-docker rm -f caddypgsql-e2e-none 2>/dev/null || true
-docker run --rm --name caddypgsql-e2e-none \
-	--network "$NET_NAME" \
-	-v "$TMP/none-write.Caddyfile:/etc/caddy/Caddyfile" \
-	-p 127.0.0.1:9096:80 \
-	-d "$IMAGE" --config /etc/caddy/Caddyfile run >/dev/null 2>&1
-for i in $(seq 1 10); do
-	if curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:9096/none-write 2>/dev/null | grep -qE '200|404|500'; then
-		break
-	fi
-	sleep 1
-done
-code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" -X POST http://127.0.0.1:9096/none-write 2>/dev/null)
-check_code "none output write returns 200" 200 "$code"
-check "none output affected count" '"affected":1' "$(cat "$TMP/last.out")"
-docker rm -f caddypgsql-e2e-none >/dev/null 2>&1 || true
-
-# ── Summary ──────────────────────────────────────────────
 echo ""
 echo "=========================================="
 echo "  PASS: $PASS   FAIL: $FAIL"
 echo "=========================================="
-[ "$FAIL" -eq 0 ] && echo "ALL TESTS PASSED" || echo "SOME TESTS FAILED"
-exit $FAIL

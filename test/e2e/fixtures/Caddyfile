@@ -5,10 +5,17 @@
 		format console
 		level debug
 	}
+
+	# Named cluster for the graphql backend to borrow.
+	pgsql {
+		database main {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+		}
+	}
 }
 
 :80 {
-	handle /items {
+	query /items {
 		pgsql {
 			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
 			query "SELECT id, label FROM items ORDER BY id"
@@ -16,14 +23,23 @@
 			cache false
 		}
 	}
-	handle /items-cached {
+	query /items-cached {
 		pgsql {
 			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
 			query "SELECT id, label FROM items ORDER BY id"
 			output json
 		}
 	}
-	handle /add {
+	query /items-auto {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "SELECT id, label FROM items ORDER BY id"
+			output json
+			cache true
+			auto_notify true
+		}
+	}
+	query /add {
 		pgsql {
 			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
 			query "INSERT INTO items (label) VALUES ($1)"
@@ -31,28 +47,82 @@
 			output none
 		}
 	}
-	handle /items.xml {
+	query /insert-returning {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "INSERT INTO items (label) VALUES ($1) RETURNING id, label"
+			bind label returning-row
+			output json
+			status 201
+		}
+	}
+	query /items.xml {
 		pgsql {
 			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
 			query "SELECT id, label FROM items ORDER BY id"
 			output xml
 		}
 	}
-	handle /items.dyn {
+	query /items.dyn {
 		pgsql {
 			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
 			query "SELECT id, label FROM items ORDER BY id"
 			output dynamic
 		}
 	}
-	handle /items.none {
+	query /items.none {
 		pgsql {
 			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
 			query "SELECT id, label FROM items ORDER BY id"
 			output none
 		}
 	}
-	handle /ro-write {
+	query /count {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "SELECT COUNT(*) AS cnt FROM items"
+			output json
+			cache false
+		}
+	}
+	query /health {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "SELECT 'alive' AS health"
+			output json
+		}
+	}
+	query /ddl {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "CREATE TABLE IF NOT EXISTS ddl_test (id SERIAL PRIMARY KEY, label TEXT)"
+			output none
+			status 204
+		}
+	}
+	query /ddl-insert {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "INSERT INTO ddl_test (label) VALUES ($1)"
+			bind label ddl-row
+			output none
+		}
+	}
+	query /ddl-select {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "SELECT id, label FROM ddl_test ORDER BY id"
+			output json
+		}
+	}
+	query /continue {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "SELECT 'ok' AS health"
+			continue
+		}
+	}
+	query /ro-write {
 		pgsql {
 			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
 			query "INSERT INTO items (label) VALUES ('blocked')"
