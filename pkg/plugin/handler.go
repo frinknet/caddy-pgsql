@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -25,16 +26,6 @@ import (
 var jsonBufPool = sync.Pool{
 	New: func() any {
 		return new(bytes.Buffer)
-	},
-}
-
-// replacerPool recycles request replacers so the bind path doesn't allocate
-// a fresh replacer (and set 7 header values) on every request. All use of a
-// pooled replacer happens synchronously inside ServeHTTP before it is
-// returned, so no leaked state survives across requests.
-var replacerPool = sync.Pool{
-	New: func() any {
-		return caddy.NewReplacer()
 	},
 }
 
@@ -117,22 +108,32 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 		return next.ServeHTTP(w, r)
 	}
 
-	// Resolve bind arguments from the request replacer. Routes with no
-	// binds have nothing to resolve, so skip building a per-request
-	// replacer entirely.
+	// Resolve bind arguments from the request replacer. The context replacer
+	// carries every placeholder Caddy sets for this request, including
+	// http.request.body (as bytes) and re.* regexp captures from matchers.
+	// A hand-built replacer would miss both.
 	var args []any
-	var err error
 	if len(m.Binds) > 0 {
-		repl := replacerPool.Get().(*caddy.Replacer)
-		defer replacerPool.Put(repl)
-		repl.Set("http.request.method", r.Method)
-		repl.Set("http.request.uri", r.URL.String())
-		repl.Set("http.request.uri.scheme", r.URL.Scheme)
-		repl.Set("http.request.uri.path", r.URL.Path)
-		repl.Set("http.request.uri.query", r.URL.RawQuery)
-		repl.Set("http.request.header", r.Header.Values)
-		repl.Set("http.request.body", r.Body)
-
+		repl, _ := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+		if repl == nil {
+			repl = caddy.NewReplacer()
+			repl.Set("http.request.method", r.Method)
+			repl.Set("http.request.uri", r.URL.String())
+			repl.Set("http.request.uri.scheme", r.URL.Scheme)
+			repl.Set("http.request.uri.path", r.URL.Path)
+			repl.Set("http.request.uri.query", r.URL.RawQuery)
+			repl.Set("http.request.header", r.Header.Values)
+			if r.Body != nil {
+				if b, rerr := io.ReadAll(io.LimitReader(r.Body, 1<<20)); rerr == nil {
+					repl.Set("http.request.body", b)
+				}
+			}
+		} else if _, ok := repl.Get("http.request.body"); !ok && r.Body != nil {
+			if b, rerr := io.ReadAll(io.LimitReader(r.Body, 1<<20)); rerr == nil {
+				repl.Set("http.request.body", b)
+			}
+		}
+		var err error
 		args, err = m.resolveArgs(repl)
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
@@ -159,6 +160,7 @@ func (m *PGSQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 
 	// Execute the statement based on plan type
 	var result *dbpkg.BatchResult
+	var err error
 	if m.plan.IsWrite {
 		result, err = site.WriteStmt(r.Context(), m.schema, m.Query, args, m.plan.ReturnsRows)
 		if err != nil {
@@ -255,7 +257,11 @@ func (m *PGSQL) formatOutput(w http.ResponseWriter, result *dbpkg.BatchResult) e
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		if result.HasRows {
-			return encodeJSON(w, map[string]any{"rows": result.Rows})
+			rows := result.Rows
+			if rows == nil {
+				rows = []map[string]any{}
+			}
+			return encodeJSON(w, map[string]any{"rows": rows})
 		}
 		return encodeJSON(w, map[string]any{"affected": result.Affected})
 

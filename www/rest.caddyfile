@@ -1,13 +1,15 @@
-# Reusable REST CRUD for one resource, built on the pgsql handler.
+# Reusable REST CRUD for one resource, built on the `pgsql` handler.
 #
 # The snippet is defined at the top level, outside any site block:
 #   import rest.caddyfile
 # Then, inside a site block:
 #   import rest notes  app.notes    body
+#   import rest assets media.assets name
 #
 # Arguments:
-#   {args[0]}  resource name: the path segment
-#   {args[1]}  schema name
+#   {args[0]}  resource name: the path segment, the matcher suffix, and the
+#              path_regexp name (so the id is {re.{args[0]}.id})
+#   {args[1]}  schema.table
 #   {args[2]}  text column exposed as "body"
 #
 # The caller must declare the method matchers once per site. Matcher names are
@@ -20,16 +22,33 @@
 #   @patch  method PATCH
 #   @delete method DELETE
 #
+# The target table needs two columns:
+#
+#   CREATE TABLE app.notes (
+#       id   SERIAL PRIMARY KEY,   -- path parameter
+#       body TEXT NOT NULL          -- {args[2]}
+#   );
+#
+# POST /api/<resource> binds the raw request body as the text column value.
+# PUT/PATCH bind the raw request body the same way (PATCH keeps the existing
+# value when the body is empty).
+#
+# {args[N]} is substituted textually when the Caddyfile is read, so it may name
+# tables and columns. Request data never reaches SQL that way: it arrives as a
+# bind, which the driver passes as a parameter.
+#
+# `database main` names the cluster declared by the global `pgsql` block;
+# rename it if your cluster is declared under another name.
 (rest) {
-	@list_resource path /api/{args[0]}
-	@item_resource path_regexp /api/{args[0]}/(?P<id>[0-9]+)$
+	@list_{args[0]} path /api/{args[0]}
+	@item_{args[0]} path_regexp {args[0]} ^/api/{args[0]}/(?P<id>[0-9]+)$
 
 	# ── /api/<resource> ────────────────────────────────────────────────
-	handle @list_resource {
+	handle @list_{args[0]} {
 		handle @get {
 			pgsql {
 				database main
-				query  "SELECT id, body FROM {args[1]} ORDER BY id DESC"
+				query  "SELECT id, {args[2]} AS body FROM {args[1]} ORDER BY id DESC"
 				output json
 			}
 		}
@@ -37,8 +56,8 @@
 		handle @post {
 			pgsql {
 				database main
-				query  "INSERT INTO {args[1]} (body) VALUES ($1) RETURNING id, body"
-				bind   1 http.request.body
+				query  "INSERT INTO {args[1]} ({args[2]}) VALUES ($1) RETURNING id, {args[2]} AS body"
+				bind   body {http.request.body}
 				output json
 				status 201
 			}
@@ -48,11 +67,11 @@
 	}
 
 	# ── /api/<resource>/<id> ───────────────────────────────────────────
-	handle @item_resource {
-	handle @get {
+	handle @item_{args[0]} {
+		handle @get {
 			pgsql {
 				database main
-				query  "SELECT id, body FROM {args[1]} WHERE id = :id"
+				query  "SELECT id, {args[2]} AS body FROM {args[1]} WHERE id = $1"
 				bind   id {re.{args[0]}.id}
 				output json
 			}
@@ -61,9 +80,9 @@
 		handle @put {
 			pgsql {
 				database main
-				query  "UPDATE {args[1]} SET body = $1 WHERE id = :id"
+				query  "UPDATE {args[1]} SET {args[2]} = $2 WHERE id = $1 RETURNING id, {args[2]} AS body"
 				bind   id   {re.{args[0]}.id}
-				bind   body http.request.body
+				bind   body {http.request.body}
 				output json
 			}
 		}
@@ -71,9 +90,9 @@
 		handle @patch {
 			pgsql {
 				database main
-				query  "UPDATE {args[1]} SET body = COALESCE($1, body) WHERE id = :id"
+				query  "UPDATE {args[1]} SET {args[2]} = COALESCE(NULLIF($2, ''), {args[2]}) WHERE id = $1 RETURNING id, {args[2]} AS body"
 				bind   id   {re.{args[0]}.id}
-				bind   body http.request.body
+				bind   body {http.request.body}
 				output json
 			}
 		}
@@ -81,8 +100,8 @@
 		handle @delete {
 			pgsql {
 				database main
-				query  "DELETE FROM {args[1]} WHERE id = :id"
-				bind   id   {re.{args[0]}.id}
+				query  "DELETE FROM {args[1]} WHERE id = $1"
+				bind   id {re.{args[0]}.id}
 				output none
 				status 204
 			}

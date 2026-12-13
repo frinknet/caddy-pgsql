@@ -1,4 +1,59 @@
+{
+	# The admin API stays enabled so the container HEALTHCHECK can poll
+	# /config/. Replace it with `admin off` if you drop the healthcheck.
+	admin localhost:2019
+
+	# The DSN comes from the environment: PGSQL_DSN. A missing variable is a
+	# config error, so this file refuses to boot without a database to talk to.
+	pgsql {
+		database main {
+			connect "{env.PGSQL_DSN}"
+		}
+	}
+}
+
+# The image keeps the REST snippet at /etc/caddy/rest.caddyfile, outside the
+# served root. The import is absolute because a relative one resolves against
+# this Caddyfile's directory (/srv/www), where the snippet no longer sits.
+# Snippets are defined at the top level, outside any site block.
+import /etc/caddy/rest.caddyfile
+
 :80 {
-	root * /svr/www
-	file_server
+	# The snippet needs the method matchers declared once per site; matcher
+	# names are unique per site, so a snippet cannot declare them itself.
+	@get    method GET
+	@post   method POST
+	@put    method PUT
+	@patch  method PATCH
+	@delete method DELETE
+
+	# One resource, one line. This is the entire CRUD surface:
+	#   GET    /api/notes      list        POST   /api/notes      create (201)
+	#   GET    /api/notes/1    fetch       PUT    /api/notes/1    replace
+	#   PATCH  /api/notes/1    update      DELETE /api/notes/1    remove (204)
+	# The caller owns the schema: create it before requests are served, e.g.
+	#   CREATE TABLE app.notes (id SERIAL PRIMARY KEY, body TEXT NOT NULL);
+	import rest notes app.notes body
+
+	# One hand-written query, for what a snippet does not cover: a cached
+	# aggregate that any write anywhere invalidates.
+	handle /api/health {
+		pgsql {
+			database main
+			query  "SELECT COUNT(*) AS notes FROM app.notes"
+			output json
+		}
+	}
+
+	# The Caddyfile is not public.
+	@private path /Caddyfile
+	handle @private {
+		respond "Not Found" 404
+	}
+
+	handle {
+		file_server {
+			root /srv/www
+		}
+	}
 }

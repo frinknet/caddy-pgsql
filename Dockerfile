@@ -80,6 +80,7 @@ COPY              www                      /srv/www
 # populate toybox
 RUN ["/bin/toybox", "sh", "-c", "cd /bin && for i in $(./toybox); do if [ \"$i\" != toybox ]; then ./toybox ln -s toybox \"$i\"; fi; done && test -L /bin/sh && test -L /bin/ls"]
 RUN mkdir -p /etc/caddy /var/lib/caddy /var/cache/caddy /tmp && chmod 1777 /tmp
+RUN mv /srv/www/rest.caddyfile /etc/caddy/rest.caddyfile
 
 ENV PATH="/bin:/usr/bin:/usr/local/bin"
 ENV XDG_CONFIG_HOME="/etc/caddy"

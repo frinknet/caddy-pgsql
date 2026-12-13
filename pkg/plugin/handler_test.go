@@ -137,6 +137,18 @@ func TestFormatOutputJSONNoRows(t *testing.T) {
 	}
 }
 
+func TestFormatOutputJSONEmptyRows(t *testing.T) {
+	m := &PGSQL{Output: "json"}
+	w := httptest.NewRecorder()
+	result := &dbpkg.BatchResult{HasRows: true, Rows: nil}
+	if err := m.formatOutput(w, result); err != nil {
+		t.Fatalf("formatOutput: %v", err)
+	}
+	if !strings.Contains(w.Body.String(), `"rows":[]`) {
+		t.Errorf("body = %s, want empty rows array, not null", w.Body.String())
+	}
+}
+
 func TestFormatOutputXML(t *testing.T) {
 	m := &PGSQL{Output: "xml"}
 	w := httptest.NewRecorder()
@@ -298,6 +310,24 @@ func TestCompileBindSegments(t *testing.T) {
 	}
 }
 
+func TestResolveArgsBodyPlaceholder(t *testing.T) {
+	// http.request.body arrives on the context replacer as bytes; resolving it
+	// must yield the body text, never a formatted io.ReadCloser.
+	repl := caddy.NewReplacer()
+	repl.Set("http.request.body", []byte("crimson"))
+	m := &PGSQL{Binds: []Bind{{Name: "body", Value: "{http.request.body}"}}}
+	if err := m.parseBinds(); err != nil {
+		t.Fatalf("parseBinds: %v", err)
+	}
+	got, err := m.resolveArgs(repl)
+	if err != nil {
+		t.Fatalf("resolveArgs: %v", err)
+	}
+	if got[0] != "crimson" {
+		t.Errorf("body arg = %q, want %q", got[0], "crimson")
+	}
+}
+
 func TestResolveArgsMatchesReplaceAll(t *testing.T) {
 	m := &PGSQL{Binds: []Bind{
 		{Name: "id", Value: "{http.request.uri.path}"},
@@ -307,8 +337,7 @@ func TestResolveArgsMatchesReplaceAll(t *testing.T) {
 	if err := m.parseBinds(); err != nil {
 		t.Fatalf("parseBinds: %v", err)
 	}
-	repl := replacerPool.Get().(*caddy.Replacer)
-	defer replacerPool.Put(repl)
+	repl := caddy.NewReplacer()
 	repl.Set("http.request.uri.path", "/items/42")
 	repl.Set("http.request.method", "GET")
 

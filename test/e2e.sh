@@ -14,7 +14,7 @@ FAIL=0
 
 cleanup() {
 	docker logs "$CONTAINER_NAME" >/tmp/caddy-pgsql-e2e-debug.log 2>&1 || true
-	docker rm -f "$CONTAINER_NAME" "$PG_NAME" >/dev/null 2>&1 || true
+	docker rm -f "$CONTAINER_NAME" "caddypgsql-e2e-default" "$PG_NAME" >/dev/null 2>&1 || true
 	docker network rm "$NET_NAME" >/dev/null 2>&1 || true
 	rm -rf "$TMP"
 }
@@ -76,6 +76,12 @@ CREATE TABLE items (
     label TEXT
 );
 INSERT INTO items (label) VALUES ('first'), ('second'), ('third');
+CREATE SCHEMA IF NOT EXISTS app;
+DROP TABLE IF EXISTS app.notes;
+CREATE TABLE app.notes (
+    id   SERIAL PRIMARY KEY,
+    body TEXT NOT NULL
+);
 SQL
 	then
 		echo "Database seeded"
@@ -87,6 +93,13 @@ SQL
 	fi
 	sleep 1
 done
+
+# ── Reusable REST snippet under test ───────────────────
+mkdir -p "$TMP/snippets"
+cp www/rest.caddyfile "$TMP/snippets/rest.caddyfile"
+# The snippet's handlers name `database main`, which the global block below
+# declares, so no rewrite is needed (contrast caddy-sqlite, whose test
+# database is named `default`).
 
 # ── Create test Caddyfile ────────────────────────────────
 # Following the same methodology as caddy-sqlite test/e2e.sh:
@@ -109,7 +122,19 @@ cat > "$TMP/Caddyfile" << 'HEREDOC'
 	}
 }
 
+# Snippets are defined at the top level, outside any site block.
+import /data/snippets/rest.caddyfile
+
 :80 {
+	# The REST snippet needs the method matchers declared once per site.
+	@get    method GET
+	@post   method POST
+	@put    method PUT
+	@patch  method PATCH
+	@delete method DELETE
+
+	import rest notes app.notes body
+
 	handle /items {
 		pgsql {
 			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
@@ -224,6 +249,15 @@ cat > "$TMP/Caddyfile" << 'HEREDOC'
 			output none
 		}
 	}
+	# Probe for the wrong-channel leg (Test 19b): created after Caddy starts
+	# (see seed), so no auto-notify trigger exists on it. Cached by default.
+	handle /probe {
+		pgsql {
+			connect "postgres://pguser:pgsql@caddypgsql-e2e-pg:5432/e2e?sslmode=disable"
+			query "SELECT id, label FROM probe ORDER BY id"
+			output json
+		}
+	}
 }
 HEREDOC
 
@@ -232,6 +266,7 @@ echo "Starting Caddy..."
 docker run --rm --name "$CONTAINER_NAME" \
 	--network "$NET_NAME" \
 	-v "$TMP/Caddyfile:/etc/caddy/Caddyfile" \
+	-v "$TMP:/data" \
 	-p 127.0.0.1:$PORT:80 \
 	-d "$IMAGE" --config /etc/caddy/Caddyfile run >/dev/null 2>&1
 
@@ -430,21 +465,284 @@ check_code "/continue returns 200" 200 "$code"
 
 echo ""
 echo "=== Test 15: repeated reads all 200 ==="
-fail=0
 for i in $(seq 1 20); do
 	code=$(fetch /items)
+	check_code "repeated read $i returns 200" 200 "$code"
+done
 
-# Test 16: idle connection reuse
 echo ""
 echo "=== Test 16: idle connection reuse ==="
 sleep 2
 code=$(fetch /items)
 check_code "read after idle window returns 200" 200 "$code"
 check "rows after idle window" first "$(cat "$TMP/last.out")"
-	check_code "repeated read $i returns 200" 200 "$code"
+
+# ── Test 17: REST snippet ──────────────────────────────
+# Exercises www/rest.caddyfile through the /data mount, CRUD against
+# app.notes (seeded above). Missing rows answer the handler's empty result
+# ({"rows":[]} / {"affected":0} with 200), not sqlite's 404: the pgsql
+# handler has no row-carried status, so we assert the actual contract.
+echo ""
+echo "=== Test 17: REST snippet ==="
+code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" http://127.0.0.1:$PORT/api/notes)
+check_code "REST list returns 200" 200 "$code"
+check "REST list has rows key" '"rows":' "$(cat "$TMP/last.out")"
+
+code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" -X POST -d 'crimson' http://127.0.0.1:$PORT/api/notes)
+check_code "REST create returns 201" 201 "$code"
+check "REST create returns the row" '"crimson"' "$(cat "$TMP/last.out")"
+ID=$(grep -o '"id":[0-9]*' "$TMP/last.out" | head -1 | cut -d: -f2)
+check "created row has an id" '^[0-9]' "$ID"
+
+code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" http://127.0.0.1:$PORT/api/notes/$ID)
+check_code "REST fetch returns 200" 200 "$code"
+check "REST fetch returns the row" '"crimson"' "$(cat "$TMP/last.out")"
+
+code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" http://127.0.0.1:$PORT/api/notes/99999)
+check_code "REST missing row returns 200" 200 "$code"
+check "REST missing row returns empty rows" '"rows":\[\]' "$(cat "$TMP/last.out")"
+
+code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" -X PATCH -d 'scarlet' http://127.0.0.1:$PORT/api/notes/$ID)
+check_code "REST patch returns 200" 200 "$code"
+check "REST patch updates the row" '"scarlet"' "$(cat "$TMP/last.out")"
+
+code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" -X PUT -d 'vermillion' http://127.0.0.1:$PORT/api/notes/$ID)
+check_code "REST put returns 200" 200 "$code"
+check "REST put replaces the row" '"vermillion"' "$(cat "$TMP/last.out")"
+
+code=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE http://127.0.0.1:$PORT/api/notes/$ID)
+check_code "REST delete returns 204" 204 "$code"
+
+code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" http://127.0.0.1:$PORT/api/notes/$ID)
+check_code "REST deleted row returns 200" 200 "$code"
+check "REST deleted row is gone" '"rows":\[\]' "$(cat "$TMP/last.out")"
+
+code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT http://127.0.0.1:$PORT/api/notes)
+check_code "REST unmatched method returns 405" 405 "$code"
+
+# ── Test 18: the image boots on its shipped config ─────
+# Every other test mounts a generated Caddyfile, so only this one exercises
+# /srv/www/Caddyfile and the snippet location the image actually ships
+# (/etc/caddy/rest.caddyfile). A broken `mv` in the Dockerfile kills the
+# container before it serves anything. The shipped config takes its DSN
+# from PGSQL_DSN and needs the app schema, seeded above.
+DEFAULT_NAME="caddypgsql-e2e-default"
+DEFAULT_PORT=9098
+docker rm -f "$DEFAULT_NAME" >/dev/null 2>&1 || true
+docker run -d --name "$DEFAULT_NAME" \
+	--network "$NET_NAME" \
+	-e PGSQL_DSN="postgres://pguser:pgsql@$PG_NAME:5432/e2e?sslmode=disable" \
+	-p "127.0.0.1:$DEFAULT_PORT:80" "$IMAGE" >/dev/null 2>&1 || true
+
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+	if curl -sf "http://127.0.0.1:$DEFAULT_PORT/" >/dev/null 2>&1; then
+		break
+	fi
+	if [ "$i" -eq 20 ]; then
+		echo "  FAIL: shipped config never served /"
+		docker logs "$DEFAULT_NAME" 2>&1 | tail -20 | sed 's/^/    /'
+		FAIL=$((FAIL + 1))
+	fi
+	sleep 1
 done
+
+echo ""
+echo "=== Test 18: shipped default config ==="
+if [ "$(docker inspect -f '{{.State.Running}}' "$DEFAULT_NAME" 2>/dev/null || echo missing)" = "true" ]; then
+	echo "  PASS: container stays up on its shipped config"
+	PASS=$((PASS + 1))
+else
+	echo "  FAIL: container exited on its shipped config"
+	docker logs "$DEFAULT_NAME" 2>&1 | tail -5 | sed 's/^/    /'
+	FAIL=$((FAIL + 1))
+fi
+
+BODY=$(curl -sf "http://127.0.0.1:$DEFAULT_PORT/" 2>/dev/null || true)
+if [ "$BODY" = "$(cat www/index.html)" ]; then
+	echo "  PASS: demo page served byte for byte"
+	PASS=$((PASS + 1))
+else
+	echo "  FAIL: demo page differs from www/index.html"
+	FAIL=$((FAIL + 1))
+fi
+
+check "REST snippet answers /api/notes" '"rows":' \
+	"$(curl -sf "http://127.0.0.1:$DEFAULT_PORT/api/notes" 2>/dev/null || true)"
+check "aggregate answers /api/health" '"notes":' \
+	"$(curl -sf "http://127.0.0.1:$DEFAULT_PORT/api/health" 2>/dev/null || true)"
+check "Caddyfile is not downloadable" '404' \
+	"$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$DEFAULT_PORT/Caddyfile" 2>/dev/null || true)"
+check "demo write returns 201" '201' \
+	"$(curl -sS -o /dev/null -w '%{http_code}' -X POST -d 'shipped' \
+		"http://127.0.0.1:$DEFAULT_PORT/api/notes" 2>/dev/null || true)"
+check "demo list shows the write" '"shipped"' \
+	"$(curl -sf "http://127.0.0.1:$DEFAULT_PORT/api/notes" 2>/dev/null || true)"
+
+docker rm -f "$DEFAULT_NAME" >/dev/null 2>&1 || true
+
+# ── Test 19: pub/sub (LISTEN/NOTIFY invalidation) ───────
+# Tests 11/12 proved a NOTIFY invalidates within TTL. These prove the other
+# legs: a write through Caddy invalidates its own cache, a NOTIFY on the
+# WRONG channel does not, a JSON payload invalidates, auto-notify
+# UPDATE/DELETE fire, a peer instance receives a write's NOTIFY, and the
+# listener reconnects after PostgreSQL restarts.
+echo ""
+echo "=== Test 19: pub/sub invalidation legs ==="
+
+# (a) Write through Caddy invalidates the same instance's cached read:
+# warm /items-cached, write via /add, read must reflect the write.
+code=$(fetch /items-cached)
+check_code "warm cache returns 200" 200 "$code"
+code=$(fetch /add)
+check_code "write through Caddy returns 200" 200 "$code"
+code=$(fetch /items-cached)
+check_code "cached read after own write returns 200" 200 "$code"
+check "cached read reflects own write" 'e2e-add' "$(cat "$TMP/last.out")"
+
+# (b) NOTIFY on the wrong channel must NOT invalidate. `items` cannot prove
+# this: /items-auto's auto_notify triggers are database-global, so any write
+# to items publishes a correct-channel NOTIFY. Use `probe`, created NOW —
+# after Caddy provisioned — so no trigger exists on it and only the manual
+# NOTIFY below can invalidate. A cache hit does not refresh the entry's 5s
+# TTL, so expire any prior entry first, then warm→write→read twice inside
+# the fresh window.
+docker exec -e PGPASSWORD=pgsql -i "$PG_NAME" psql -U pguser -d e2e >/dev/null 2>&1 <<'SQL'
+DROP TABLE IF EXISTS probe;
+CREATE TABLE probe (id SERIAL PRIMARY KEY, label TEXT);
+SQL
+sleep 6
+code=$(fetch /probe)
+check_code "probe warm returns 200" 200 "$code"
+docker exec -e PGPASSWORD=pgsql -i "$PG_NAME" psql -U pguser -d e2e >/dev/null 2>&1 <<'SQL'
+INSERT INTO probe (label) VALUES ('wrong-channel-row');
+NOTIFY some_other_channel, '';
+SQL
+code=$(fetch /probe)
+check_code "probe read after wrong-channel NOTIFY returns 200" 200 "$code"
+WRONG_SEEN=""
+if grep -q 'wrong-channel-row' "$TMP/last.out"; then WRONG_SEEN=1; fi
+# Second immediate read: still inside the 5s TTL from the warm above. Both
+# reads must lack the row for the wrong-channel leg to pass.
+code=$(fetch /probe)
+if grep -q 'wrong-channel-row' "$TMP/last.out"; then WRONG_SEEN=1; fi
+if [ -n "$WRONG_SEEN" ]; then
+	echo "  FAIL: wrong-channel NOTIFY invalidated the cache"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: wrong-channel NOTIFY ignored"
+	PASS=$((PASS + 1))
+fi
+
+# (c) JSON payload on the right channel invalidates (external writer
+# using the trigger wire format without auto_notify on this cluster).
+docker exec -e PGPASSWORD=pgsql -i "$PG_NAME" psql -U pguser -d e2e >/dev/null 2>&1 <<'SQL'
+INSERT INTO items (label) VALUES ('hasura-json-row');
+NOTIFY pgsql_cache_invalidate, '{"table":"items","op":"INSERT","data":{"id":999},"old":null}';
+SQL
+code=$(fetch /items-cached)
+check_code "cached read after NOTIFY returns 200" 200 "$code"
+check "JSON NOTIFY invalidated" 'hasura-json-row' "$(cat "$TMP/last.out")"
+
+# (d)+(e) auto-notify UPDATE and DELETE fire the trigger: warm /items-auto,
+# UPDATE then DELETE externally, reads must reflect both within TTL.
+code=$(fetch /items-auto)
+check_code "auto warm returns 200" 200 "$code"
+docker exec -e PGPASSWORD=pgsql -i "$PG_NAME" psql -U pguser -d e2e >/dev/null 2>&1 <<'SQL'
+UPDATE items SET label = 'auto-updated' WHERE label = 'first';
+SQL
+code=$(fetch /items-auto)
+check_code "auto read after UPDATE returns 200" 200 "$code"
+check "auto-notify UPDATE invalidated" 'auto-updated' "$(cat "$TMP/last.out")"
+
+docker exec -e PGPASSWORD=pgsql -i "$PG_NAME" psql -U pguser -d e2e >/dev/null 2>&1 <<'SQL'
+DELETE FROM items WHERE label = 'auto-updated';
+SQL
+code=$(fetch /items-auto)
+check_code "auto read after DELETE returns 200" 200 "$code"
+if grep -q 'auto-updated' "$TMP/last.out"; then
+	echo "  FAIL: auto-notify DELETE did not invalidate"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: auto-notify DELETE invalidated"
+	PASS=$((PASS + 1))
+fi
+
+# (f) Two instances, one database: a write through instance B invalidates
+# instance A's cached read via NOTIFY (instance A's own `notifyWrite` emits
+# `NOTIFY ..., ''`, which the peer's listener bumps anon on).
+PEER_NAME="caddypgsql-e2e-peer"
+PEER_PORT=9097
+docker rm -f "$PEER_NAME" >/dev/null 2>&1 || true
+# Peer config: the main Caddyfile with the site port swapped.
+sed "s/^:80 {/:$PEER_PORT {/" "$TMP/Caddyfile" > "$TMP/Caddyfile.peer"
+docker run -d --name "$PEER_NAME" \
+	--network "$NET_NAME" \
+	-v "$TMP/Caddyfile.peer:/etc/caddy/Caddyfile" \
+	-v "$TMP:/data" \
+	-p "127.0.0.1:$PEER_PORT:$PEER_PORT" \
+	"$IMAGE" run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || true
+PEER_READY=0
+for i in $(seq 1 15); do
+	if curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$PEER_PORT/items" 2>/dev/null | grep -qE '200|404|500'; then
+		PEER_READY=1
+		break
+	fi
+	sleep 1
+done
+if [ "$PEER_READY" = 1 ]; then
+	# Warm A's cache, write through B, read A must reflect it without TTL wait.
+	code=$(fetch /items-cached)
+	check_code "peer setup: A warm returns 200" 200 "$code"
+	code=$(curl -s -o "$TMP/last.out" -w "%{http_code}" "http://127.0.0.1:$PEER_PORT/add")
+	check_code "peer write returns 200" 200 "$code"
+	sleep 1
+	code=$(fetch /items-cached)
+	check_code "A read after peer write returns 200" 200 "$code"
+	check "peer write invalidated A via NOTIFY" 'e2e-add' "$(cat "$TMP/last.out")"
+else
+	echo "  FAIL: peer instance never became ready"
+	docker logs "$PEER_NAME" 2>&1 | tail -10 | sed 's/^/    /'
+	FAIL=$((FAIL + 1))
+fi
+docker rm -f "$PEER_NAME" >/dev/null 2>&1 || true
+
+# (g) Listener reconnect: restart PostgreSQL, then an external NOTIFY must
+# still invalidate (the listener reconnects with 2s backoff).
+echo "Restarting PostgreSQL for reconnect check..."
+docker restart "$PG_NAME" >/dev/null 2>&1 || true
+for i in $(seq 1 30); do
+	if docker exec "$PG_NAME" pg_isready -U pguser -d e2e >/dev/null 2>&1; then
+		break
+	fi
+	sleep 1
+done
+code=$(fetch /items-cached)
+check_code "read after PG restart returns 200" 200 "$code"
+docker exec -e PGPASSWORD=pgsql -i "$PG_NAME" psql -U pguser -d e2e >/dev/null 2>&1 <<'SQL'
+INSERT INTO items (label) VALUES ('after-restart-row');
+NOTIFY pgsql_cache_invalidate, '';
+SQL
+# Listener backoff is 2s; poll briefly instead of one shot.
+FOUND=""
+for i in $(seq 1 10); do
+	code=$(fetch /items-cached)
+	if grep -q 'after-restart-row' "$TMP/last.out"; then
+		FOUND=1
+		break
+	fi
+	sleep 1
+done
+if [ -n "$FOUND" ]; then
+	echo "  PASS: listener reconnected after PG restart"
+	PASS=$((PASS + 1))
+else
+	echo "  FAIL: listener did not reconnect after PG restart"
+	FAIL=$((FAIL + 1))
+fi
 
 echo ""
 echo "=========================================="
 echo "  PASS: $PASS   FAIL: $FAIL"
 echo "=========================================="
+[ "$FAIL" -eq 0 ] && echo "ALL TESTS PASSED" || echo "SOME TESTS FAILED"
+exit $FAIL

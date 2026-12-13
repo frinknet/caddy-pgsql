@@ -273,6 +273,15 @@ func TestNotifyTriggerSQL(t *testing.T) {
 	if !strings.Contains(ddl, "DROP TRIGGER IF EXISTS pgsql_cache_notify_items") {
 		t.Error("DDL should drop existing trigger before creating")
 	}
+	// All three DML ops must fire the trigger, with TG_OP branches for each.
+	if !strings.Contains(ddl, "AFTER INSERT OR UPDATE OR DELETE") {
+		t.Error("DDL should fire on INSERT, UPDATE and DELETE")
+	}
+	for _, op := range []string{"IF TG_OP = 'DELETE'", "ELSIF TG_OP = 'UPDATE'"} {
+		if !strings.Contains(ddl, op) {
+			t.Errorf("DDL missing %q branch", op)
+		}
+	}
 }
 
 func TestNotifyTriggerSQLQuotesIdentifiers(t *testing.T) {
@@ -361,5 +370,30 @@ func TestClusterHandleNotify(t *testing.T) {
 	c.handleNotify(`{"table":"unknown","op":"INSERT","data":{},"old":null}`)
 	if c.anon.Load() != 5 {
 		t.Fatalf("anon gen = %d, want 5 after unknown table notify", c.anon.Load())
+	}
+
+	// Valid JSON with no table (e.g. `{}`) takes the anon-only branch.
+	c.handleNotify(`{}`)
+	if c.anon.Load() != 6 {
+		t.Fatalf("anon gen = %d, want 6 after empty-object notify", c.anon.Load())
+	}
+}
+
+func TestClusterHandleNotifyNoTablesMap(t *testing.T) {
+	// Without AutoNotify the tables map is empty (it is only populated when
+	// triggers are created at open). A Hasura event then bumps anon only and
+	// must not create schema counters: schema-keyed readers are unaffected,
+	// which is the documented fallback for external events.
+	c := &Cluster{
+		profile: Profile{CacheTTL: time.Minute, CacheMax: 100, Timeout: time.Second},
+		gens:    sync.Map{},
+		anon:    atomic.Uint64{},
+	}
+	c.handleNotify(`{"table":"items","op":"UPDATE","data":{"id":1},"old":{"id":1}}`)
+	if c.anon.Load() != 1 {
+		t.Fatalf("anon gen = %d, want 1", c.anon.Load())
+	}
+	if _, ok := c.gens.Load("public"); ok {
+		t.Error("schema counter created without a tables entry")
 	}
 }

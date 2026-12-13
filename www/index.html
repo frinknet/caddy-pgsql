@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>caddy-pgsql</title></head>
+<body>
+<h1>caddy-pgsql</h1>
+<p>REST CRUD for <code>app.notes</code> is live at
+<code>/api/notes</code> (GET list, POST create, GET/PUT/PATCH/DELETE
+<code>/api/notes/&lt;id&gt;</code>); <code>/api/health</code> returns the row
+count. The schema is yours to create:</p>
+<pre>CREATE TABLE app.notes (id SERIAL PRIMARY KEY, body TEXT NOT NULL);</pre>
+</body>
+</html>

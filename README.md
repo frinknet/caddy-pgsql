@@ -4,6 +4,10 @@
 HTTP request handler. It is a backend for `caddy-graphql` and shares that
 consumer's `Site`/`Runtime`/`Dialect` contract.
 
+## Offline tools
+
+`go`, `npm`, and `apt` must **only** be run inside Docker. The host environment must not have these tools available or used directly.
+
 ## Modules
 
 | Module ID | Type | Purpose |
@@ -146,6 +150,48 @@ pgsql {
 **Hasura wire compatibility:** the NOTIFY payload shape matches Hasura's
 event trigger format (`table`, `op`, `data`, `old`), so tools built for
 Hasura's `skor` can consume our notifications directly.
+
+## Reusable REST snippet
+
+The image ships `www/rest.caddyfile` at `/etc/caddy/rest.caddyfile`, outside
+the served root. Import it at the top level, declare the method matchers once
+per site, then import it once per resource:
+
+```caddyfile
+import /etc/caddy/rest.caddyfile
+
+:80 {
+    @get    method GET
+    @post   method POST
+    @put    method PUT
+    @patch  method PATCH
+    @delete method DELETE
+
+    import rest notes app.notes body
+}
+```
+
+That one line is the whole CRUD surface for `app.notes`:
+
+| Route              | Answers |
+|---|---|
+| `GET /api/notes`   | `{"rows": [...]}` newest first |
+| `POST /api/notes`  | `201` with the created row; the raw request body is the `body` value |
+| `GET /api/notes/1` | the row, or `{"rows": []}` when missing |
+| `PUT /api/notes/1` | replaces the text column from the raw request body |
+| `PATCH /api/notes/1` | updates the text column (empty body keeps the existing value) |
+| `DELETE /api/notes/1` | `204` |
+| any other method on those paths | `405` |
+
+Arguments are `import rest <resource> <schema.table> <column>`; the column is
+exposed as `body` in responses. The table needs `id` (path parameter) and the
+named column, e.g. `CREATE TABLE app.notes (id SERIAL PRIMARY KEY, body TEXT
+NOT NULL)`. The snippet's handlers name cluster `database main`; rename them
+if your cluster is declared under another name.
+
+The shipped `www/Caddyfile` wires exactly this up against `app.notes` plus a
+`/api/health` count, taking its DSN from the `PGSQL_DSN` environment variable
+(`connect "{env.PGSQL_DSN}"`). It refuses to boot without one.
 
 ## Placeholders
 

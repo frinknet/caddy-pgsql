@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -111,7 +113,16 @@ func (m *Engine) Provision(ctx caddy.Context) error {
 		if profile.Timeout == 0 && m.engine.Timeout > 0 {
 			profile.Timeout = m.engine.Timeout
 		}
-		if err := m.OpenCluster(ctx, decl.name, decl.dsn, decl.readOnly, profile); err != nil {
+		dsn := decl.dsn
+		if strings.HasPrefix(dsn, "{env.") && strings.HasSuffix(dsn, "}") {
+			name := strings.TrimSuffix(strings.TrimPrefix(dsn, "{env."), "}")
+			v, ok := os.LookupEnv(name)
+			if !ok {
+				return fmt.Errorf("pgsql: open cluster %q: environment variable %s is not set", decl.name, name)
+			}
+			dsn = v
+		}
+		if err := m.OpenCluster(ctx, decl.name, dsn, decl.readOnly, profile); err != nil {
 			return fmt.Errorf("pgsql: open cluster %q: %w", decl.name, err)
 		}
 	}
