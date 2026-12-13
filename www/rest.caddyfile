@@ -1,0 +1,93 @@
+# Reusable REST CRUD for one resource, built on the pgsql handler.
+#
+# The snippet is defined at the top level, outside any site block:
+#   import rest.caddyfile
+# Then, inside a site block:
+#   import rest notes  app.notes    body
+#
+# Arguments:
+#   {args[0]}  resource name: the path segment
+#   {args[1]}  schema name
+#   {args[2]}  text column exposed as "body"
+#
+# The caller must declare the method matchers once per site. Matcher names are
+# unique per site, so a snippet cannot define them (importing it twice would be
+# a duplicate-definition error):
+#
+#   @get    method GET
+#   @post   method POST
+#   @put    method PUT
+#   @patch  method PATCH
+#   @delete method DELETE
+#
+(rest) {
+	@list_resource path /api/{args[0]}
+	@item_resource path_regexp /api/{args[0]}/(?P<id>[0-9]+)$
+
+	# ── /api/<resource> ────────────────────────────────────────────────
+	handle @list_resource {
+		handle @get {
+			pgsql {
+				database main
+				query  "SELECT id, body FROM {args[1]} ORDER BY id DESC"
+				output json
+			}
+		}
+
+		handle @post {
+			pgsql {
+				database main
+				query  "INSERT INTO {args[1]} (body) VALUES ($1) RETURNING id, body"
+				bind   1 http.request.body
+				output json
+				status 201
+			}
+		}
+
+		respond "method not allowed" 405
+	}
+
+	# ── /api/<resource>/<id> ───────────────────────────────────────────
+	handle @item_resource {
+	handle @get {
+			pgsql {
+				database main
+				query  "SELECT id, body FROM {args[1]} WHERE id = :id"
+				bind   id {re.{args[0]}.id}
+				output json
+			}
+		}
+
+		handle @put {
+			pgsql {
+				database main
+				query  "UPDATE {args[1]} SET body = $1 WHERE id = :id"
+				bind   id   {re.{args[0]}.id}
+				bind   body http.request.body
+				output json
+			}
+		}
+
+		handle @patch {
+			pgsql {
+				database main
+				query  "UPDATE {args[1]} SET body = COALESCE($1, body) WHERE id = :id"
+				bind   id   {re.{args[0]}.id}
+				bind   body http.request.body
+				output json
+			}
+		}
+
+		handle @delete {
+			pgsql {
+				database main
+				query  "DELETE FROM {args[1]} WHERE id = :id"
+				bind   id   {re.{args[0]}.id}
+				output none
+				status 204
+			}
+		}
+
+		respond "method not allowed" 405
+	}
+}

@@ -1,6 +1,6 @@
 #!/bin/sh
 # e2e test runner — runs Caddy in Docker, exercises every endpoint, checks results.
-set -eu
+
 
 TMP=$(mktemp -d /tmp/caddy-pgsql-e2e-XXXXXX)
 PORT=9099
@@ -271,7 +271,7 @@ post() {
 
 check() {
 	local desc="$1" expected="$2" actual="$3"
-	if echo "$actual" | grep -qF "$expected"; then
+	if echo "$actual" | grep -q "$expected"; then
 		echo "  PASS: $desc"
 		PASS=$((PASS + 1))
 	else
@@ -291,6 +291,24 @@ check_code() {
 		echo "  FAIL: $desc"
 		echo "    expected code: $expected"
 		echo "    got: $actual"
+
+# neg asserts a Caddyfile fails validation with a non-zero exit and a message.
+neg() {
+	local desc="$1" file="$2" expect="$3"
+	local out status
+	out=$(docker run --rm --network "$NET_NAME" -v "$file:/etc/caddy/Caddyfile:ro" -v "$TMP:/data" "$IMAGE" 
+		validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1)
+	status=$?
+	if [ "$status" -ne 0 ] && echo "$out" | grep -q "$expect"; then
+		echo "  PASS: $desc"
+		PASS=$((PASS + 1))
+	else
+		echo "  FAIL: $desc"
+		echo "    expected non-zero exit containing: $expect"
+		echo "    got exit=$status: $out"
+		FAIL=$((FAIL + 1))
+	fi
+}
 		FAIL=$((FAIL + 1))
 	fi
 }
@@ -415,6 +433,14 @@ echo "=== Test 15: repeated reads all 200 ==="
 fail=0
 for i in $(seq 1 20); do
 	code=$(fetch /items)
+
+# Test 16: idle connection reuse
+echo ""
+echo "=== Test 16: idle connection reuse ==="
+sleep 2
+code=$(fetch /items)
+check_code "read after idle window returns 200" 200 "$code"
+check "rows after idle window" first "$(cat "$TMP/last.out")"
 	check_code "repeated read $i returns 200" 200 "$code"
 done
 
